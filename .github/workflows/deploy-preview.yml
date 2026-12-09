@@ -28,7 +28,12 @@ concurrency:
 
 jobs:
   deploy:
+    # Previews are OFF until the runner is isolated from production (audit
+    # #102: preview builds execute PR code as the production user on the mini).
+    # Re-enable by setting the repository variable PREVIEWS_ENABLED=true once
+    # the runner runs as a dedicated user in a restricted runner group.
     if: >-
+      vars.PREVIEWS_ENABLED == 'true' &&
       (github.event_name == 'workflow_dispatch' ||
       (github.event.pull_request.head.repo.full_name == github.repository &&
       github.actor != 'dependabot[bot]'))

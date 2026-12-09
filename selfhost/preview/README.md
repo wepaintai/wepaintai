@@ -11,6 +11,13 @@ Every open same-repository pull request can receive an isolated preview at
 No preview reads or writes the production Convex deployment. Preview data is
 disposable and is removed when the PR closes.
 
+
+> **Status: disabled.** `deploy-preview.yml` runs only when the repository
+> variable `PREVIEWS_ENABLED` is `true`. Right now the runner executes PR code as
+> the production user on the mini (audit #102, High). Re-enable only after the
+> runner runs as a dedicated user, in a runner group limited to this
+> repository's default-branch workflows. Cleanup on PR close keeps running.
+
 ## Pool architecture
 
 The Mac mini has a bounded pool of fixed Convex slots. The default pool size is

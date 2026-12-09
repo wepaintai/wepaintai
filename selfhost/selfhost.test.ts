@@ -51,6 +51,11 @@ describe('GitHub workflows', () => {
     expect(wf).not.toContain('refs/pull/')
   })
 
+  test('deploy-preview stays off unless PREVIEWS_ENABLED is set (audit #102)', () => {
+    const wf = read('.github/workflows/deploy-preview.yml')
+    expect(wf).toMatch(/^ {4}if: >-\n {6}vars\.PREVIEWS_ENABLED == 'true' &&$/m)
+  })
+
   test('cleanup-preview never executes host-installed helpers', () => {
     const wf = read('.github/workflows/cleanup-preview.yml')
     const code = wf

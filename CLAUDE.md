@@ -130,7 +130,7 @@ redirects to `/login`; both are a single "Continue with Google" button.
 
 ### PR Previews
 
-Every open same-repo PR can be served at `https://preview-pr-<N>.wepaint.ai` from a bounded pool of isolated self-hosted Convex slots. Each slot runs the branch's frontend, functions, schema, database, file storage, and preview-only Google auth; production data and sessions are never shared. When all slots are occupied, PRs queue until cleanup releases capacity. Built on the Mac mini's self-hosted runner; redeployed on every push, torn down on PR close. Details: `selfhost/preview/README.md`.
+**Currently disabled** (audit #102): the deploy job runs only when the repository variable `PREVIEWS_ENABLED` is `true`, which should happen only once the runner is isolated from production. When enabled, every open same-repo PR can be served at `https://preview-pr-<N>.wepaint.ai` from a bounded pool of isolated self-hosted Convex slots. Each slot runs the branch's frontend, functions, schema, database, file storage, and preview-only Google auth; production data and sessions are never shared. When all slots are occupied, PRs queue until cleanup releases capacity. Built on the Mac mini's self-hosted runner; redeployed on every push, torn down on PR close. Details: `selfhost/preview/README.md`.
 
 ### Development Notes
 
