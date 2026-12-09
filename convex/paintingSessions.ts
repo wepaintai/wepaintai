@@ -380,6 +380,38 @@ export const deleteSession = mutation({
 });
 
 /**
+ * Operator-only soft delete, run with `npx convex run` and the admin key. It
+ * exists for sessions no signed-in owner can delete, such as guest sessions
+ * left behind by production smoke tests. With `skipGrace`, the next
+ * purgeDeletedSessions run hard-deletes the sessions and all their children.
+ */
+export const adminSoftDeleteSessions = internalMutation({
+  args: {
+    sessionIds: v.array(v.id("paintingSessions")),
+    skipGrace: v.optional(v.boolean()),
+  },
+  returns: v.object({ deleted: v.number(), skipped: v.number() }),
+  handler: async (ctx, args) => {
+    if (args.sessionIds.length > 100) {
+      throw new Error("At most 100 sessions per call");
+    }
+    const deletedAt = args.skipGrace ? Date.now() - DELETED_SESSION_GRACE_MS - 1 : Date.now();
+    let deleted = 0;
+    let skipped = 0;
+    for (const sessionId of args.sessionIds) {
+      const session = await ctx.db.get(sessionId);
+      if (!session || session.purgeStartedAt !== undefined) {
+        skipped += 1;
+        continue;
+      }
+      await ctx.db.patch(sessionId, { deletedAt });
+      deleted += 1;
+    }
+    return { deleted, skipped };
+  },
+});
+
+/**
  * Restore a soft-deleted session (owner only). Only possible until the
  * purge cron hard-deletes it after the grace window.
  */
