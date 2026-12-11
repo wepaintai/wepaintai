@@ -3,6 +3,7 @@ import { api } from "../../convex/_generated/api";
 import { Id } from "../../convex/_generated/dataModel";
 import { useCallback, useEffect, useState, useRef, useMemo, useSyncExternalStore } from "react";
 import { p2pLogger } from "../lib/p2p-logger";
+import { createStableStrokeReuser } from "../utils/stableStrokes";
 import { holdCapabilitiesWhileLoading, resolveSessionCapabilities } from "../utils/sessionCapabilities";
 import {
   reportSyncFailure,
@@ -863,8 +864,17 @@ export function usePaintingSession(
     };
   }, [sessionId, leaveSession, removeViewerState, currentUser.id]);
 
+  // Reuse unchanged stroke objects across query updates so identity-keyed
+  // render caches (StrokePath memo, WeakMap path cache) keep hitting.
+  const reuseStrokes = useMemo(() => createStableStrokeReuser<Stroke>(), []);
+  const stableStrokes = useMemo(
+    () => reuseStrokes(strokes as Stroke[] | undefined),
+    [reuseStrokes, strokes]
+  );
+
   // Memoized strokes with pre-sorted order and metadata for O(1) access
   const { memoizedStrokes, lastStrokeInfo } = useMemo(() => {
+    const strokes = stableStrokes;
     if (!strokes || strokes.length === 0) {
       return { memoizedStrokes: EMPTY_STROKES, lastStrokeInfo: null };
     }
@@ -893,7 +903,7 @@ export function usePaintingSession(
         order: last.strokeOrder
       }
     };
-  }, [strokes]);
+  }, [stableStrokes]);
 
 
   // TODO: Implement a more direct catch-up query if getSessionStrokes proves insufficient

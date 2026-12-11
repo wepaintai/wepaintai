@@ -27,8 +27,17 @@ export function DraggableWindow({
 }: DraggableWindowProps) {
   const [isDragging, setIsDragging] = React.useState(false)
   const [pos, setPos] = React.useState(initialPosition)
-  const [dragOffset, setDragOffset] = React.useState({ x: 0, y: 0 })
+  const dragOffsetRef = React.useRef({ x: 0, y: 0 })
+  const latestPosRef = React.useRef(position ?? initialPosition)
+  const onMoveRef = React.useRef(onMove)
+  const onDragEndRef = React.useRef(onDragEnd)
   const ref = React.useRef<HTMLDivElement>(null)
+
+  React.useEffect(() => {
+    latestPosRef.current = position ?? pos
+    onMoveRef.current = onMove
+    onDragEndRef.current = onDragEnd
+  }, [position, pos, onMove, onDragEnd])
 
   React.useEffect(() => {
     if (!position) {
@@ -38,58 +47,49 @@ export function DraggableWindow({
 
   const startDrag = (e: React.MouseEvent | React.TouchEvent) => {
     e.preventDefault()
-    setIsDragging(true)
     const clientX = 'touches' in e ? e.touches[0].clientX : e.clientX
     const clientY = 'touches' in e ? e.touches[0].clientY : e.clientY
     const rect = ref.current?.getBoundingClientRect()
-    if (rect) setDragOffset({ x: clientX - rect.left, y: clientY - rect.top })
+    if (rect) dragOffsetRef.current = { x: clientX - rect.left, y: clientY - rect.top }
+    setIsDragging(true)
   }
 
-  const move = React.useCallback(
-    (e: MouseEvent | TouchEvent) => {
-      if (!isDragging) return
+  // Attach listeners once per drag gesture instead of tearing down & re-binding on every drag pixel
+  React.useEffect(() => {
+    if (!isDragging) return
+    const handleMove = (e: MouseEvent | TouchEvent) => {
       const clientX = 'touches' in e ? e.touches[0].clientX : (e as MouseEvent).clientX
       const clientY = 'touches' in e ? e.touches[0].clientY : (e as MouseEvent).clientY
-      const newX = clientX - dragOffset.x
-      const newY = clientY - dragOffset.y
+      const newX = clientX - dragOffsetRef.current.x
+      const newY = clientY - dragOffsetRef.current.y
       const maxX = window.innerWidth - (ref.current?.offsetWidth || width)
       const maxY = window.innerHeight - (ref.current?.offsetHeight || 300)
       const next = {
         x: Math.max(0, Math.min(newX, maxX)),
         y: Math.max(0, Math.min(newY, maxY)),
       }
+      latestPosRef.current = next
       setPos(next)
-      onMove?.(next)
-    },
-    [isDragging, dragOffset, onMove, width]
-  )
-
-  const endDrag = React.useCallback(() => {
-    setIsDragging(false)
-    if (onDragEnd) {
-      const current = position ?? pos
-      const rect = ref.current?.getBoundingClientRect() ?? null
-      onDragEnd(current, rect)
+      onMoveRef.current?.(next)
     }
-  }, [onDragEnd, position, pos])
-
-  React.useEffect(() => {
-    if (!isDragging) return
-    const mouseMove = (e: MouseEvent) => move(e)
-    const mouseUp = () => endDrag()
-    const touchMove = (e: TouchEvent) => move(e)
-    const touchEnd = () => endDrag()
-    document.addEventListener('mousemove', mouseMove)
-    document.addEventListener('mouseup', mouseUp)
-    document.addEventListener('touchmove', touchMove, { passive: false })
-    document.addEventListener('touchend', touchEnd)
+    const handleEnd = () => {
+      setIsDragging(false)
+      if (onDragEndRef.current) {
+        const rect = ref.current?.getBoundingClientRect() ?? null
+        onDragEndRef.current(latestPosRef.current, rect)
+      }
+    }
+    document.addEventListener('mousemove', handleMove)
+    document.addEventListener('mouseup', handleEnd)
+    document.addEventListener('touchmove', handleMove, { passive: false })
+    document.addEventListener('touchend', handleEnd)
     return () => {
-      document.removeEventListener('mousemove', mouseMove)
-      document.removeEventListener('mouseup', mouseUp)
-      document.removeEventListener('touchmove', touchMove)
-      document.removeEventListener('touchend', touchEnd)
+      document.removeEventListener('mousemove', handleMove)
+      document.removeEventListener('mouseup', handleEnd)
+      document.removeEventListener('touchmove', handleMove)
+      document.removeEventListener('touchend', handleEnd)
     }
-  }, [isDragging, move, endDrag])
+  }, [isDragging, width])
 
   return (
     <div

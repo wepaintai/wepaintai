@@ -1,7 +1,11 @@
 import { mutation, query, internalMutation, type MutationCtx, type QueryCtx } from "./_generated/server";
 import { v } from "convex/values";
 import { Id } from "./_generated/dataModel";
+import { internal } from "./_generated/api";
 import { assertCanModifySession } from "./sessionAuth";
+
+/** Max rows a cleanup run deletes before rescheduling itself. */
+const CLEANUP_BATCH_SIZE = 200;
 
 /**
  * Authorization: allow owner, guest owner, or valid editKey collaborator,
@@ -39,37 +43,19 @@ export const joinP2PSession = mutation({
   handler: async (ctx, args) => {
     await assertSessionAccess(ctx, args.sessionId, args.guestKey, args.editKey);
 
-    // Get active peers from presence data
+    // Get active peers from presence data using composite index
     const thirtySecondsAgo = Date.now() - 30 * 1000;
     const activePeers = await ctx.db
       .query("userPresence")
-      .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
-      .filter((q) => q.gt(q.field("lastSeen"), thirtySecondsAgo))
+      .withIndex("by_session_last_seen", (q) =>
+        q.eq("sessionId", args.sessionId).gt("lastSeen", thirtySecondsAgo)
+      )
       .collect();
-    
-    console.log("Active peers in session:", activePeers.map(p => ({ 
-      userName: p.userName, 
-      userId: p.userId,
-      lastSeen: p.lastSeen 
-    })));
-    console.log("Looking for peers different from:", args.peerId);
     
     // Extract peer IDs - use userId if it matches a user ID pattern, otherwise use userName
     const peerIds = activePeers
-      .map(p => {
-        // If the peer has a userId, use the ID string representation
-        if (p.userId) {
-          const idStr = p.userId.toString();
-          console.log(`Peer ${p.userName} has userId: ${idStr}`);
-          return idStr;
-        }
-        // Otherwise use userName
-        console.log(`Peer ${p.userName} has no userId, using name`);
-        return p.userName;
-      })
+      .map(p => (p.userId ? p.userId.toString() : p.userName))
       .filter(id => id !== args.peerId);
-    
-    console.log("Final peer list:", peerIds);
     
     // Determine connection mode based on peer count
     const mode: "mesh" | "sfu" = peerIds.length >= 4 ? "sfu" : "mesh";
@@ -167,13 +153,17 @@ export const deleteSignals = mutation({
   handler: async (ctx, args) => {
     await assertSessionAccess(ctx, args.sessionId, args.guestKey, args.editKey);
 
-    for (const id of args.signalIds) {
-      const doc = await ctx.db.get(id);
-      // Only delete signals in this session that were addressed to the caller
-      if (doc && doc.sessionId === args.sessionId && doc.toPeerId === args.peerId) {
-        await ctx.db.delete(id);
-      }
-    }
+    const docs = await Promise.all(args.signalIds.map((id) => ctx.db.get(id)));
+    await Promise.all(
+      docs
+        .filter(
+          (doc): doc is NonNullable<typeof doc> =>
+            doc !== null &&
+            doc.sessionId === args.sessionId &&
+            doc.toPeerId === args.peerId
+        )
+        .map((doc) => ctx.db.delete(doc._id))
+    );
     return null;
   },
 });
@@ -192,32 +182,31 @@ export const leaveP2PSession = mutation({
   handler: async (ctx, args) => {
     await assertSessionAccess(ctx, args.sessionId, args.guestKey, args.editKey);
 
-    // Clean up any pending signals for this peer
-    const signalsTo = await ctx.db
-      .query("webrtcSignals")
-      .withIndex("by_session_to", (q) => 
-        q.eq("sessionId", args.sessionId).eq("toPeerId", args.peerId)
-      )
-      .collect();
-    
-    for (const signal of signalsTo) {
-      await ctx.db.delete(signal._id);
-    }
-    
-    // Clean up signals from this peer
-    const signalsFrom = await ctx.db
-      .query("webrtcSignals")
-      .filter((q) => 
-        q.and(
-          q.eq(q.field("sessionId"), args.sessionId),
-          q.eq(q.field("fromPeerId"), args.peerId)
+    // Clean up pending signals addressed to or sent from this peer in parallel
+    const [signalsTo, signalsFrom] = await Promise.all([
+      ctx.db
+        .query("webrtcSignals")
+        .withIndex("by_session_to", (q) =>
+          q.eq("sessionId", args.sessionId).eq("toPeerId", args.peerId)
         )
-      )
-      .collect();
-    
-    for (const signal of signalsFrom) {
-      await ctx.db.delete(signal._id);
+        .collect(),
+      ctx.db
+        .query("webrtcSignals")
+        .withIndex("by_session_from", (q) =>
+          q.eq("sessionId", args.sessionId).eq("fromPeerId", args.peerId)
+        )
+        .collect(),
+    ]);
+
+    const seenIds = new Set<string>();
+    const idsToDelete: Id<"webrtcSignals">[] = [];
+    for (const signal of [...signalsTo, ...signalsFrom]) {
+      if (!seenIds.has(signal._id)) {
+        seenIds.add(signal._id);
+        idsToDelete.push(signal._id);
+      }
     }
+    await Promise.all(idsToDelete.map((id) => ctx.db.delete(id)));
     
     return null;
   },
@@ -229,18 +218,21 @@ export const leaveP2PSession = mutation({
 export const cleanupOldSignals = internalMutation({
   args: {},
   returns: v.null(),
-  handler: async (ctx) => {
+  handler: async (ctx): Promise<null> => {
     const oneMinuteAgo = Date.now() - 60 * 1000;
     
     const oldSignals = await ctx.db
       .query("webrtcSignals")
       .withIndex("by_timestamp", (q) => q.lt("timestamp", oneMinuteAgo))
-      .collect();
+      .take(CLEANUP_BATCH_SIZE);
     
-    for (const signal of oldSignals) {
-      await ctx.db.delete(signal._id);
+    await Promise.all(oldSignals.map((signal) => ctx.db.delete(signal._id)));
+
+    // Bounded batch: keep draining a backlog instead of waiting for the next cron tick.
+    if (oldSignals.length === CLEANUP_BATCH_SIZE) {
+      await ctx.scheduler.runAfter(0, internal.webrtc.cleanupOldSignals, {});
     }
-    
+
     return null;
   },
 });

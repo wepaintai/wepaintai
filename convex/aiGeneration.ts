@@ -1,7 +1,7 @@
 import { v } from "convex/values";
 import { action, query } from "./_generated/server";
 import { internal } from "./_generated/api";
-import type { Id } from "./_generated/dataModel";
+import type { Doc, Id } from "./_generated/dataModel";
 import { canReadSession } from "./sessionAuth";
 import { isPromptTooLong, MAX_PROMPT_LENGTH } from "./tokenPolicy";
 import { beginErrorMessage } from "./aiOperations";
@@ -262,24 +262,21 @@ export const getSessionGenerations = query({
     // deleted, or that expired unplaced, were freed and drop out. The URL is
     // always derived from the blob (this also covers legacy rows that have
     // generatedImageId but no resultImageUrl).
-    const generations = await ctx.db
-      .query("aiGenerations")
-      .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
-      .order("desc")
-      .take(50);
-    const results = [];
-    for (const g of generations) {
-      if (results.length >= 10) break;
-      if (g.status !== "completed") continue;
+    // Query only completed generations via composite index so failed/moderated
+    // rows don't waste read quota or crowd out usable results.
+    const RESULT_LIMIT = 10;
+    const CHUNK_SIZE = 25;
+    const MAX_SCANNED = 100;
+    const resolveGeneration = async (g: Doc<"aiGenerations">) => {
       let storageId = g.generatedImageId;
       if (!storageId && g.placedImageId) {
         const layer = await ctx.db.get(g.placedImageId);
         if (layer && layer.sessionId === args.sessionId) storageId = layer.storageId;
       }
-      if (!storageId) continue;
+      if (!storageId) return null;
       const url = await ctx.storage.getUrl(storageId);
-      if (!url) continue;
-      results.push({
+      if (!url) return null;
+      return {
         _id: g._id,
         prompt: g.prompt,
         resultImageUrl: url,
@@ -287,8 +284,38 @@ export const getSessionGenerations = query({
         generatedImageId: storageId,
         provider: g.provider,
         createdAt: g.createdAt,
-      });
+      };
+    };
+    type ResolvedGeneration = NonNullable<Awaited<ReturnType<typeof resolveGeneration>>>;
+
+    // Stream the index in chunks (resolved in parallel) until 10 usable results
+    // are found, so a run of freed outputs can't hide older valid ones. Bounded
+    // by MAX_SCANNED to cap reads.
+    const results: ResolvedGeneration[] = [];
+    let chunk: Doc<"aiGenerations">[] = [];
+    let scanned = 0;
+    const flush = async () => {
+      const resolved = await Promise.all(chunk.map(resolveGeneration));
+      chunk = [];
+      for (const r of resolved) {
+        if (r && results.length < RESULT_LIMIT) results.push(r);
+      }
+    };
+    for await (const g of ctx.db
+      .query("aiGenerations")
+      .withIndex("by_session_status", (q) =>
+        q.eq("sessionId", args.sessionId).eq("status", "completed")
+      )
+      .order("desc")) {
+      chunk.push(g);
+      scanned++;
+      if (chunk.length === CHUNK_SIZE) {
+        await flush();
+        if (results.length >= RESULT_LIMIT) break;
+      }
+      if (scanned >= MAX_SCANNED) break;
     }
+    if (chunk.length > 0 && results.length < RESULT_LIMIT) await flush();
     return results;
   },
 });

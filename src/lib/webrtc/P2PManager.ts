@@ -33,6 +33,10 @@ export interface P2PManagerOptions {
 }
 
 export const DEFAULT_CURSOR_SEND_INTERVAL_MS = 33;
+/** Delay before re-reading signals after a handling or delete failure. */
+const SIGNAL_RETRY_MS = 1000;
+/** Attempts before a signal that keeps failing to apply is dropped. */
+const MAX_SIGNAL_ATTEMPTS = 5;
 
 export class P2PManager {
   private config: P2PConfig;
@@ -44,6 +48,12 @@ export class P2PManager {
   private guestKey?: string;
   private editKey?: string;
   private pollingInterval: ReturnType<typeof setInterval> | null = null;
+  private signalUnsubscribe: (() => void) | null = null;
+  private processingSignalIds = new Set<string>();
+  private handledSignalIds = new Set<string>();
+  private signalFailureCounts = new Map<string, number>();
+  private signalRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private recheckSignals: (() => void) | null = null;
   private destroyed = false;
   private cursorSendIntervalMs: number;
   private lastCursorSentAt = Number.NEGATIVE_INFINITY;
@@ -221,16 +231,7 @@ export class P2PManager {
         this.metrics.bytesTransferred += data.byteLength;
         
         if (packet.t === 'pt') {
-          console.log('📥 P2P: Received stroke packet', { 
-            from: peerId, 
-            strokeId: packet.id,
-            x: packet.x,
-            y: packet.y,
-            pressure: packet.p
-          });
           p2pLogger.logP2P('receivePacket', { from: peerId, strokeId: packet.id });
-        } else if (packet.t === 'cu') {
-          // Don't log cursor packets (too frequent)
         }
         
         this.onPacketReceived?.(peerId, packet);
@@ -260,52 +261,150 @@ export class P2PManager {
   }
 
   /**
-   * Start polling for signaling messages
+   * Process a batch of signaling messages and delete them once handled.
+   * Deduplicates via processingSignalIds so overlapping reactive updates
+   * never process the same signal twice. Signals that were handled but whose
+   * delete failed are remembered in handledSignalIds so a retry only re-sends
+   * the delete instead of re-applying them. Any failure schedules a re-check,
+   * since the reactive query won't fire again unless its result changes.
    */
-  private startSignalPolling(): void {
-    if (this.destroyed || this.pollingInterval) {
-      return;
-    }
-    this.pollingInterval = setInterval(async () => {
-      if (this.destroyed) {
-        return;
-      }
-      try {
-        const signals = await this.convexClient.query(api.webrtc.getSignals, {
-          sessionId: this.sessionId,
-          peerId: this.peerId,
-          guestKey: this.guestKey,
-          editKey: this.editKey,
-        });
+  private async processSignals(
+    signals: Array<{
+      id: Id<"webrtcSignals">;
+      fromPeerId: string;
+      type: 'offer' | 'answer' | 'ice-candidate';
+      data: any;
+    }>
+  ): Promise<void> {
+    if (this.destroyed || signals.length === 0) return;
 
+    const freshSignals = signals.filter((s) => !this.processingSignalIds.has(s.id));
+    if (freshSignals.length === 0) return;
+
+    for (const s of freshSignals) {
+      this.processingSignalIds.add(s.id);
+    }
+
+    let needsRetry = false;
+    try {
+      const doneIds: Id<"webrtcSignals">[] = [];
+      for (const signal of freshSignals) {
         if (this.destroyed) {
           return;
         }
-
-        if (signals.length > 0) {
-          // Process signals
-          console.log(`📨 P2P: Received ${signals.length} signals`);
-          for (const signal of signals) {
-            if (this.destroyed) {
-              return;
-            }
-            await this.handleSignal(signal);
+        if (this.handledSignalIds.has(signal.id)) {
+          doneIds.push(signal.id);
+          continue;
+        }
+        try {
+          await this.handleSignal(signal);
+          this.handledSignalIds.add(signal.id);
+          this.signalFailureCounts.delete(signal.id);
+          doneIds.push(signal.id);
+        } catch (error) {
+          const failures = (this.signalFailureCounts.get(signal.id) ?? 0) + 1;
+          console.error(`Signal handling error (attempt ${failures}):`, error);
+          if (failures >= MAX_SIGNAL_ATTEMPTS) {
+            // Give up on a poisoned signal so it doesn't retry forever.
+            this.signalFailureCounts.delete(signal.id);
+            this.handledSignalIds.add(signal.id);
+            doneIds.push(signal.id);
+          } else {
+            this.signalFailureCounts.set(signal.id, failures);
+            needsRetry = true;
           }
-          
-          // Delete processed signals
-          const signalIds = signals.map(s => s.id);
+        }
+      }
+
+      if (doneIds.length > 0 && !this.destroyed) {
+        try {
           await this.convexClient.mutation(api.webrtc.deleteSignals, {
-            signalIds,
+            signalIds: doneIds,
             sessionId: this.sessionId,
             peerId: this.peerId,
             guestKey: this.guestKey,
             editKey: this.editKey,
           });
+          for (const id of doneIds) {
+            this.handledSignalIds.delete(id);
+          }
+        } catch (error) {
+          console.error('Signal delete error:', error);
+          needsRetry = true;
         }
+      }
+    } finally {
+      for (const s of freshSignals) {
+        this.processingSignalIds.delete(s.id);
+      }
+      if (needsRetry) {
+        this.scheduleSignalRecheck();
+      }
+    }
+  }
+
+  /** Re-read the current signal set after a failure (watchQuery mode only). */
+  private scheduleSignalRecheck(): void {
+    if (this.destroyed || !this.recheckSignals || this.signalRetryTimer) return;
+    this.signalRetryTimer = setTimeout(() => {
+      this.signalRetryTimer = null;
+      this.recheckSignals?.();
+    }, SIGNAL_RETRY_MS);
+  }
+
+  /**
+   * Subscribe to incoming signaling messages via Convex reactive watchQuery
+   * (zero idle polling RPCs), falling back to interval polling only when
+   * watchQuery is unavailable (e.g. minimal unit-test mocks).
+   */
+  private startSignalPolling(): void {
+    if (this.destroyed || this.pollingInterval || this.signalUnsubscribe) {
+      return;
+    }
+
+    const signalArgs = {
+      sessionId: this.sessionId,
+      peerId: this.peerId,
+      guestKey: this.guestKey,
+      editKey: this.editKey,
+    };
+
+    if (typeof this.convexClient.watchQuery === 'function') {
+      const watch = this.convexClient.watchQuery(api.webrtc.getSignals, signalArgs);
+      const handleUpdate = () => {
+        if (this.destroyed) return;
+        let signals: Awaited<ReturnType<typeof watch.localQueryResult>>;
+        try {
+          signals = watch.localQueryResult();
+        } catch (error) {
+          // getSignals errored (e.g. access revoked); wait for the next update.
+          console.error('Signal subscription error:', error);
+          return;
+        }
+        if (signals && signals.length > 0) {
+          void this.processSignals(signals);
+        }
+      };
+      this.recheckSignals = handleUpdate;
+      this.signalUnsubscribe = watch.onUpdate(handleUpdate);
+      handleUpdate();
+      return;
+    }
+
+    this.pollingInterval = setInterval(async () => {
+      if (this.destroyed) {
+        return;
+      }
+      try {
+        const signals = await this.convexClient.query(api.webrtc.getSignals, signalArgs);
+        if (this.destroyed) {
+          return;
+        }
+        await this.processSignals(signals);
       } catch (error) {
         console.error('Signal polling error:', error);
       }
-    }, 1000); // Poll every second
+    }, 1000);
   }
 
   /**
@@ -462,11 +561,23 @@ export class P2PManager {
     }
     this.pendingCursorPacket = null;
 
-    // Stop polling
+    // Stop signal subscription or fallback polling
+    if (this.signalUnsubscribe) {
+      this.signalUnsubscribe();
+      this.signalUnsubscribe = null;
+    }
     if (this.pollingInterval) {
       clearInterval(this.pollingInterval);
       this.pollingInterval = null;
     }
+    if (this.signalRetryTimer) {
+      clearTimeout(this.signalRetryTimer);
+      this.signalRetryTimer = null;
+    }
+    this.recheckSignals = null;
+    this.processingSignalIds.clear();
+    this.handledSignalIds.clear();
+    this.signalFailureCounts.clear();
 
     // Close all peer connections
     for (const peer of this.peers.values()) {

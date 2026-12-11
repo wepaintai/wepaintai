@@ -12,9 +12,18 @@ interface LogEntry {
   details?: any;
 }
 
+const MAX_P2P_LOGS = 500;
+
 class P2PLogger {
   private logs: LogEntry[] = [];
   private enabled = false;
+
+  private pushLog(entry: LogEntry) {
+    this.logs.push(entry);
+    if (this.logs.length > MAX_P2P_LOGS) {
+      this.logs.splice(0, this.logs.length - MAX_P2P_LOGS);
+    }
+  }
 
   enable() {
     this.enabled = true;
@@ -39,7 +48,7 @@ class P2PLogger {
       details
     };
     
-    this.logs.push(entry);
+    this.pushLog(entry);
     console.log(`%c[P2P] ${action}`, 'color: green', details || '');
   }
 
@@ -53,7 +62,7 @@ class P2PLogger {
       details
     };
     
-    this.logs.push(entry);
+    this.pushLog(entry);
     
     // Warn if this is a live stroke update
     if (action.includes('updateLiveStroke')) {

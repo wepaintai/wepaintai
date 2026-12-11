@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { memo, useState } from 'react'
 import { useQuery, useAction } from 'convex/react'
 import { api } from '../../convex/_generated/api'
 import { Coins, Loader2 } from 'lucide-react'
@@ -7,7 +7,7 @@ interface TokenDisplayProps {
   className?: string
 }
 
-export function TokenDisplay({ className = '' }: TokenDisplayProps) {
+export const TokenDisplay = memo(function TokenDisplay({ className = '' }: TokenDisplayProps) {
   const [showPurchaseModal, setShowPurchaseModal] = useState(false)
   const [purchasing, setPurchasing] = useState(false)
   const [selectedPackageKey, setSelectedPackageKey] = useState<'50_tokens' | '125_tokens'>(
@@ -16,7 +16,8 @@ export function TokenDisplay({ className = '' }: TokenDisplayProps) {
 
   // Always call hooks in the same order - this is a React requirement
   const tokenBalance = useQuery(api.tokens.getTokenBalance)
-  const tokenPackages = useQuery(api.polar.getTokenPackages)
+  // Only subscribe to token packages when the purchase modal is open
+  const tokenPackages = useQuery(api.polar.getTokenPackages, showPurchaseModal ? {} : 'skip')
   const createCheckout = useAction(api.polar.createCheckout)
 
   const handlePurchase = async () => {
@@ -149,4 +150,4 @@ export function TokenDisplay({ className = '' }: TokenDisplayProps) {
       )}
     </>
   )
-}
+})

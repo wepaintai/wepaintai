@@ -159,9 +159,9 @@ export const clearSessionViewerStates = internalMutation({
       .withIndex("by_session_viewer", (q) => q.eq("sessionId", args.sessionId))
       .collect();
 
-    for (const viewerState of viewerStates) {
-      await ctx.db.delete(viewerState._id);
-    }
+    await Promise.all(
+      viewerStates.map((viewerState) => ctx.db.delete(viewerState._id))
+    );
     return null;
   },
 });

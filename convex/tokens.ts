@@ -19,27 +19,22 @@ export const tokenOperationValidator = v.union(
 export const getTokenBalance = query({
   args: {},
   handler: async (ctx) => {
-    console.log("[getTokenBalance] Starting query");
-    
     // Return null immediately if running in an environment without auth
     // This prevents any auth-related errors from being thrown
     if (typeof ctx.auth === 'undefined') {
-      console.log("[getTokenBalance] Running without auth context");
       return null;
     }
     
     try {
       // Check if auth is available
       if (!ctx.auth || typeof ctx.auth.getUserIdentity !== 'function') {
-        console.log("[getTokenBalance] Auth not properly configured");
         return null;
       }
       
       let identity;
       try {
         identity = await ctx.auth.getUserIdentity();
-      } catch (authError) {
-        console.log("[getTokenBalance] Auth error:", authError);
+      } catch {
         return null;
       }
       

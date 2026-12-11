@@ -1,6 +1,10 @@
 import { mutation, query, internalMutation } from "./_generated/server";
 import { v } from "convex/values";
+import { internal } from "./_generated/api";
 import { assertCanModifySession, canReadSession } from "./sessionAuth";
+
+/** Max rows a cleanup run deletes before rescheduling itself. */
+const CLEANUP_BATCH_SIZE = 200;
 
 /**
  * Update or create a live stroke for a user
@@ -136,8 +140,9 @@ export const getLiveStrokes = query({
     
     const rows = await ctx.db
       .query("liveStrokes")
-      .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
-      .filter((q) => q.gt(q.field("lastUpdated"), thirtySecondsAgo))
+      .withIndex("by_session_last_updated", (q) =>
+        q.eq("sessionId", args.sessionId).gt("lastUpdated", thirtySecondsAgo)
+      )
       .collect();
     // Never expose a guest's per-browser guestId: it keys their presence and
     // live stroke, so leaking it would let others impersonate them.
@@ -211,16 +216,21 @@ export const clearLiveStroke = mutation({
 export const cleanupStaleLiveStrokes = internalMutation({
   args: {},
   returns: v.null(),
-  handler: async (ctx) => {
+  handler: async (ctx): Promise<null> => {
     const thirtySecondsAgo = Date.now() - 30 * 1000; // 30 seconds
     
     const staleLiveStrokes = await ctx.db
       .query("liveStrokes")
-      .filter((q) => q.lt(q.field("lastUpdated"), thirtySecondsAgo))
-      .collect();
+      .withIndex("by_last_updated", (q) => q.lt("lastUpdated", thirtySecondsAgo))
+      .take(CLEANUP_BATCH_SIZE);
 
-    for (const liveStroke of staleLiveStrokes) {
-      await ctx.db.delete(liveStroke._id);
+    await Promise.all(
+      staleLiveStrokes.map((liveStroke) => ctx.db.delete(liveStroke._id))
+    );
+
+    // Bounded batch: keep draining a backlog instead of waiting for the next cron tick.
+    if (staleLiveStrokes.length === CLEANUP_BATCH_SIZE) {
+      await ctx.scheduler.runAfter(0, internal.liveStrokes.cleanupStaleLiveStrokes, {});
     }
 
     return null;
@@ -249,9 +259,9 @@ export const clearSessionLiveStrokes = mutation({
       .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
       .collect();
 
-    for (const liveStroke of liveStrokes) {
-      await ctx.db.delete(liveStroke._id);
-    }
+    await Promise.all(
+      liveStrokes.map((liveStroke) => ctx.db.delete(liveStroke._id))
+    );
 
     return null;
   },

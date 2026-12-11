@@ -36,16 +36,17 @@ export const updatePaintLayerOrder = mutation({
     if (!session) throw new Error("Session not found");
     await assertCanModifySession(ctx, session, args.guestKey, { editKey: args.editKey });
     
-    // Get all images to validate order range
-    const uploadedImages = await ctx.db
-      .query("uploadedImages")
-      .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
-      .collect();
-    
-    const aiImages = await ctx.db
-      .query("aiGeneratedImages")
-      .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
-      .collect();
+    // Get all images in parallel to validate order range
+    const [uploadedImages, aiImages] = await Promise.all([
+      ctx.db
+        .query("uploadedImages")
+        .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
+        .collect(),
+      ctx.db
+        .query("aiGeneratedImages")
+        .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
+        .collect(),
+    ]);
     
     // Total layers including paint layer
     const totalLayers = uploadedImages.length + aiImages.length + 1;
@@ -130,16 +131,17 @@ export const normalizeLayerOrders = mutation({
     if (!session) throw new Error("Session not found");
     await assertCanModifySession(ctx, session, args.guestKey, { editKey: args.editKey });
     
-    // Get all images
-    const uploadedImages = await ctx.db
-      .query("uploadedImages")
-      .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
-      .collect();
-    
-    const aiImages = await ctx.db
-      .query("aiGeneratedImages")
-      .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
-      .collect();
+    // Get all images in parallel
+    const [uploadedImages, aiImages] = await Promise.all([
+      ctx.db
+        .query("uploadedImages")
+        .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
+        .collect(),
+      ctx.db
+        .query("aiGeneratedImages")
+        .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
+        .collect(),
+    ]);
     
     // Get paint layer order
     const paintLayerOrder = session.paintLayerOrder ?? 0;
@@ -151,9 +153,10 @@ export const normalizeLayerOrders = mutation({
       ...aiImages.map(img => ({ ...img, type: 'ai' as const }))
     ].sort((a, b) => a.layerOrder - b.layerOrder);
     
-    // Reassign sequential orders
+    // Reassign sequential orders (only patching changed rows)
     await Promise.all(
       allLayers.map(async (layer, index) => {
+        if (layer.layerOrder === index) return;
         if (layer.type === 'paint') {
           await ctx.db.patch(args.sessionId, {
             paintLayerOrder: index,

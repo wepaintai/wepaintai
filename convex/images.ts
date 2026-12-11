@@ -265,16 +265,24 @@ export const commitImageUpload = mutation({
     const y = assertFiniteNumber(args.y, "y");
     const filename = sanitizeFilename(args.filename);
 
-    // Get the current max layer order from ALL images (uploaded and AI)
-    const uploadedImages = await ctx.db
-      .query("uploadedImages")
-      .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
-      .collect();
-
-    const aiImages = await ctx.db
-      .query("aiGeneratedImages")
-      .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
-      .collect();
+    // Get the current max layer order from ALL layers (uploaded, AI, paint) using O(1) index peeks
+    const [topUploaded, topAI, topPaint] = await Promise.all([
+      ctx.db
+        .query("uploadedImages")
+        .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
+        .order("desc")
+        .first(),
+      ctx.db
+        .query("aiGeneratedImages")
+        .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
+        .order("desc")
+        .first(),
+      ctx.db
+        .query("paintLayers")
+        .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
+        .order("desc")
+        .first(),
+    ]);
 
     const paintLayerOrder = uploadSession.paintLayerOrder ?? 0;
     const canvasWidth = sanitizeCanvasDimension(
@@ -291,13 +299,12 @@ export const commitImageUpload = mutation({
     // Use "cover" fit (fill canvas; may crop) but never upscale above 1
     const computedScale = Math.min(Math.max(scaleX, scaleY), 1);
 
-    let maxLayerOrder = paintLayerOrder;
-    uploadedImages.forEach((img) => {
-      maxLayerOrder = Math.max(maxLayerOrder, img.layerOrder);
-    });
-    aiImages.forEach((img) => {
-      maxLayerOrder = Math.max(maxLayerOrder, img.layerOrder);
-    });
+    const maxLayerOrder = Math.max(
+      paintLayerOrder,
+      topUploaded?.layerOrder ?? -1,
+      topAI?.layerOrder ?? -1,
+      topPaint?.layerOrder ?? -1,
+    );
 
     const newLayerOrder = maxLayerOrder + 1;
 
@@ -391,16 +398,24 @@ export const addAIGeneratedImage = mutation({
     const persistedImageUrl = await ctx.storage.getUrl(args.storageId);
     if (!persistedImageUrl) throw new Error("Storage object not found");
 
-    // Get the current max layer order from ALL images (uploaded and AI)
-    const uploadedImages = await ctx.db
-      .query("uploadedImages")
-      .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
-      .collect();
-
-    const aiImages = await ctx.db
-      .query("aiGeneratedImages")
-      .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
-      .collect();
+    // Get the current max layer order from ALL layers using O(1) index peeks
+    const [topUploaded, topAI, topPaint] = await Promise.all([
+      ctx.db
+        .query("uploadedImages")
+        .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
+        .order("desc")
+        .first(),
+      ctx.db
+        .query("aiGeneratedImages")
+        .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
+        .order("desc")
+        .first(),
+      ctx.db
+        .query("paintLayers")
+        .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
+        .order("desc")
+        .first(),
+    ]);
 
     // Canvas size: client hint (bounded), else the session's, else a default
     const canvasWidth = sanitizeCanvasDimension(
@@ -412,14 +427,13 @@ export const addAIGeneratedImage = mutation({
       600
     );
 
-    // Find max layer order across all images, starting with the paint layer
-    let maxLayerOrder = session.paintLayerOrder ?? 0;
-    uploadedImages.forEach(img => {
-      maxLayerOrder = Math.max(maxLayerOrder, img.layerOrder);
-    });
-    aiImages.forEach(img => {
-      maxLayerOrder = Math.max(maxLayerOrder, img.layerOrder);
-    });
+    // Find max layer order across all layers, starting with the paint layer
+    const maxLayerOrder = Math.max(
+      session.paintLayerOrder ?? 0,
+      topUploaded?.layerOrder ?? -1,
+      topAI?.layerOrder ?? -1,
+      topPaint?.layerOrder ?? -1,
+    );
 
     // Set new image to top layer
     const newLayerOrder = maxLayerOrder + 1;
@@ -470,46 +484,45 @@ export const getSessionImages = query({
     if (!(await canReadSession(ctx, session, args.guestKey, args.editKey))) {
       return [] as any[];
     }
-    // Get uploaded images
-    const uploadedImages = await ctx.db
-      .query("uploadedImages")
-      .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
-      .collect();
+    // Fetch uploaded and AI-generated images in parallel
+    const [uploadedImages, aiImages] = await Promise.all([
+      ctx.db
+        .query("uploadedImages")
+        .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
+        .collect(),
+      ctx.db
+        .query("aiGeneratedImages")
+        .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
+        .collect(),
+    ]);
 
-    // Get storage URLs for uploaded images
-    const uploadedWithUrls = await Promise.all(
-      uploadedImages.map(async (image) => {
-        const url = await ctx.storage.getUrl(image.storageId);
-        return {
+    const [uploadedWithUrls, aiWithType] = await Promise.all([
+      Promise.all(
+        uploadedImages.map(async (image) => {
+          const url = await ctx.storage.getUrl(image.storageId);
+          return {
+            ...image,
+            url,
+            type: "uploaded" as const,
+          };
+        })
+      ),
+      Promise.all(
+        aiImages.map(async (image) => ({
           ...image,
-          url,
-          type: "uploaded" as const,
-        };
-      })
-    );
-
-    // Get AI-generated images
-    const aiImages = await ctx.db
-      .query("aiGeneratedImages")
-      .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
-      .collect();
-
-    // Resolve fresh URLs for storage-backed AI images; legacy rows only have imageUrl
-    const aiWithType = await Promise.all(
-      aiImages.map(async (image) => ({
-        ...image,
-        _id: image._id as any, // Keep the original AI image ID
-        url: image.storageId
-          ? (await ctx.storage.getUrl(image.storageId)) ?? image.imageUrl
-          : image.imageUrl,
-        type: "ai-generated" as const,
-        // Map to match uploaded image structure
-        storageId: (image.storageId ?? null) as any,
-        filename: "ai-generated.png",
-        mimeType: "image/png",
-        userId: undefined,
-      }))
-    );
+          _id: image._id as any, // Keep the original AI image ID
+          url: image.storageId
+            ? (await ctx.storage.getUrl(image.storageId)) ?? image.imageUrl
+            : image.imageUrl,
+          type: "ai-generated" as const,
+          // Map to match uploaded image structure
+          storageId: (image.storageId ?? null) as any,
+          filename: "ai-generated.png",
+          mimeType: "image/png",
+          userId: undefined,
+        }))
+      ),
+    ]);
 
     // Combine and sort by layer order
     const allImages = [...uploadedWithUrls, ...aiWithType];
@@ -689,27 +702,25 @@ export const deleteImage = mutation({
     // even for edit-link collaborators.
     await assertCanModifySession(ctx, session, args.guestKey, { ownerOnly: true });
 
-    // Delete any strokes attached to this image layer
-    const attachedStrokes = await ctx.db
-      .query("strokes")
-      .withIndex("by_layer", (q) =>
-        q.eq("sessionId", image.sessionId).eq("layerId", args.imageId)
-      )
-      .collect();
-    for (const s of attachedStrokes) {
-      await ctx.db.delete(s._id);
-    }
-
-    // Delete any deletedStrokes cached for this image layer
-    const attachedDeleted = await ctx.db
-      .query("deletedStrokes")
-      .withIndex("by_session_layer_deleted", (q) =>
-        q.eq("sessionId", image.sessionId).eq("layerId", args.imageId)
-      )
-      .collect();
-    for (const ds of attachedDeleted) {
-      await ctx.db.delete(ds._id);
-    }
+    // Delete any strokes & deletedStrokes attached to this image layer in parallel
+    const [attachedStrokes, attachedDeleted] = await Promise.all([
+      ctx.db
+        .query("strokes")
+        .withIndex("by_layer", (q) =>
+          q.eq("sessionId", image.sessionId).eq("layerId", args.imageId)
+        )
+        .collect(),
+      ctx.db
+        .query("deletedStrokes")
+        .withIndex("by_session_layer_deleted", (q) =>
+          q.eq("sessionId", image.sessionId).eq("layerId", args.imageId)
+        )
+        .collect(),
+    ]);
+    await Promise.all([
+      ...attachedStrokes.map((s) => ctx.db.delete(s._id)),
+      ...attachedDeleted.map((ds) => ctx.db.delete(ds._id)),
+    ]);
 
     // Delete the record first so reference counting excludes this row, then
     // the blob unless another live record still references it
@@ -922,11 +933,8 @@ export const deleteAIImage = mutation({
     editKey: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
-    console.log('[deleteAIImage] Attempting to delete AI image:', args.imageId);
-    
     const image = await ctx.db.get(args.imageId);
     if (!image) {
-      console.error('[deleteAIImage] AI image not found:', args.imageId);
       throw new Error("AI image not found");
     }
 
@@ -935,36 +943,31 @@ export const deleteAIImage = mutation({
     // Hard delete (layer, attached strokes and the stored file): owner only,
     // even for edit-link collaborators.
     await assertCanModifySession(ctx, session, args.guestKey, { ownerOnly: true });
-    
-    console.log('[deleteAIImage] Found image to delete:', image);
 
-    // Delete any strokes attached to this AI image layer
-    const attachedStrokes = await ctx.db
-      .query("strokes")
-      .withIndex("by_layer", (q) =>
-        q.eq("sessionId", image.sessionId).eq("layerId", args.imageId)
-      )
-      .collect();
-    for (const s of attachedStrokes) {
-      await ctx.db.delete(s._id);
-    }
-
-    // Delete any deletedStrokes cached for this AI image layer
-    const attachedDeleted = await ctx.db
-      .query("deletedStrokes")
-      .withIndex("by_session_layer_deleted", (q) =>
-        q.eq("sessionId", image.sessionId).eq("layerId", args.imageId)
-      )
-      .collect();
-    for (const ds of attachedDeleted) {
-      await ctx.db.delete(ds._id);
-    }
+    // Delete any strokes & deletedStrokes attached to this AI image layer in parallel
+    const [attachedStrokes, attachedDeleted] = await Promise.all([
+      ctx.db
+        .query("strokes")
+        .withIndex("by_layer", (q) =>
+          q.eq("sessionId", image.sessionId).eq("layerId", args.imageId)
+        )
+        .collect(),
+      ctx.db
+        .query("deletedStrokes")
+        .withIndex("by_session_layer_deleted", (q) =>
+          q.eq("sessionId", image.sessionId).eq("layerId", args.imageId)
+        )
+        .collect(),
+    ]);
+    await Promise.all([
+      ...attachedStrokes.map((s) => ctx.db.delete(s._id)),
+      ...attachedDeleted.map((ds) => ctx.db.delete(ds._id)),
+    ]);
 
     // Delete the record first so reference counting excludes this row, then
     // the backing blob unless another live record still references it
     await ctx.db.delete(args.imageId);
     await deleteStorageIfUnreferenced(ctx, image.storageId);
-    console.log('[deleteAIImage] AI image deleted successfully');
 
     // Get all remaining images (both uploaded and AI) to properly reorder
     const uploadedImages = await ctx.db

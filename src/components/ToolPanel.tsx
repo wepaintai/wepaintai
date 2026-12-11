@@ -1,9 +1,7 @@
-import React from 'react'
+import React, { Suspense, lazy } from 'react'
 import {
   Paintbrush,
-  FolderOpen,
   Save,
-  Palette,
   Undo2,
   Redo2,
   X,
@@ -29,17 +27,19 @@ import {
   Scan,
   Loader2
 } from 'lucide-react'
-import { AuthModal } from './AuthModal'
-import { LibraryModal } from './LibraryModal'
-import { GuestRecentModal } from './GuestRecentModal'
-import { BrushSettingsModal, type BrushSettings } from './BrushSettingsModal'
+import type { BrushSettings } from './BrushSettingsModal'
 import { useAuthState } from '../lib/auth-client'
 import { useLibrary } from '../hooks/useLibrary'
 import { useClipboardContext } from '../context/ClipboardContext'
-import { DraggableWindow } from './DraggableWindow'
-import { ShareModal } from './ShareModal'
 import { Id } from '../../convex/_generated/dataModel'
 import { startNewCanvas } from '../utils/newCanvas'
+
+const AuthModal = lazy(() => import('./AuthModal').then((m) => ({ default: m.AuthModal })))
+const LibraryModal = lazy(() => import('./LibraryModal').then((m) => ({ default: m.LibraryModal })))
+const GuestRecentModal = lazy(() => import('./GuestRecentModal').then((m) => ({ default: m.GuestRecentModal })))
+const BrushSettingsModal = lazy(() => import('./BrushSettingsModal').then((m) => ({ default: m.BrushSettingsModal })))
+const DraggableWindow = lazy(() => import('./DraggableWindow').then((m) => ({ default: m.DraggableWindow })))
+const ShareModal = lazy(() => import('./ShareModal').then((m) => ({ default: m.ShareModal })))
 
 // Types
 export interface Layer {
@@ -188,13 +188,7 @@ const Slider = React.memo(({ value, min, max, onChange, icon: Icon, label, color
           min={min}
           max={max}
           value={displayedValue}
-          onInput={(e: React.FormEvent<HTMLInputElement>) => {
-            const v = Number((e.target as HTMLInputElement).value)
-            setTempValue(v)
-            onChange(v)
-          }}
           onChange={(e) => {
-            // Fallback for environments only emitting change
             const v = Number(e.target.value)
             setTempValue(v)
             onChange(v)
@@ -485,11 +479,34 @@ const LayerItem = React.memo(({
   canDelete?: boolean
 }) => {
   const [showOpacitySlider, setShowOpacitySlider] = React.useState(false)
+  const [draggingOpacity, setDraggingOpacity] = React.useState<number | null>(null)
   const [confirmingDelete, setConfirmingDelete] = React.useState(false)
   const deleteConfirmTimeoutRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
+  const displayedOpacity = draggingOpacity ?? layer.opacity
+  const releaseOpacityListenerRef = React.useRef<(() => void) | null>(null)
+
+  // End a slider drag wherever the pointer is released (it may leave the input),
+  // so the local override never outlives the gesture and hides remote updates.
+  const beginOpacityDrag = React.useCallback(() => {
+    releaseOpacityListenerRef.current?.()
+    const release = () => {
+      setDraggingOpacity(null)
+      window.removeEventListener('pointerup', release, true)
+      window.removeEventListener('pointercancel', release, true)
+      releaseOpacityListenerRef.current = null
+    }
+    window.addEventListener('pointerup', release, true)
+    window.addEventListener('pointercancel', release, true)
+    releaseOpacityListenerRef.current = release
+  }, [])
+
+  React.useEffect(() => {
+    if (!showOpacitySlider) setDraggingOpacity(null)
+  }, [showOpacitySlider])
 
   React.useEffect(() => () => {
     if (deleteConfirmTimeoutRef.current) clearTimeout(deleteConfirmTimeoutRef.current)
+    releaseOpacityListenerRef.current?.()
   }, [])
   
   return (
@@ -506,12 +523,6 @@ const LayerItem = React.memo(({
         <button
           type="button"
           disabled={readOnly}
-          onPointerDown={(e) => {
-            e.preventDefault()
-            e.stopPropagation()
-            if (readOnly) return
-            onVisibilityChange(!layer.visible)
-          }}
           onClick={(e) => {
             e.preventDefault()
             e.stopPropagation()
@@ -601,11 +612,17 @@ const LayerItem = React.memo(({
             type="range"
             min="0"
             max="100"
-            value={layer.opacity * 100}
-            onChange={(e) => onOpacityChange(Number(e.target.value) / 100)}
+            value={displayedOpacity * 100}
+            onChange={(e) => {
+              const nextOpacity = Number(e.target.value) / 100
+              setDraggingOpacity(nextOpacity)
+              onOpacityChange(nextOpacity)
+            }}
+            onPointerDown={beginOpacityDrag}
+            onBlur={() => setDraggingOpacity(null)}
             className="w-full h-1 bg-white/20 rounded-full appearance-none cursor-pointer"
             style={{
-              background: `linear-gradient(to right, hsl(0, 0%, 50%) 0%, hsl(0, 0%, 50%) ${layer.opacity * 100}%, rgba(255, 255, 255, 0.2) ${layer.opacity * 100}%, rgba(255, 255, 255, 0.2) 100%)`
+              background: `linear-gradient(to right, hsl(0, 0%, 50%) 0%, hsl(0, 0%, 50%) ${displayedOpacity * 100}%, rgba(255, 255, 255, 0.2) ${displayedOpacity * 100}%, rgba(255, 255, 255, 0.2) 100%)`
             }}
           />
         </div>
@@ -617,7 +634,7 @@ const LayerItem = React.memo(({
 LayerItem.displayName = 'LayerItem'
 
 // Main ToolPanel component
-export function ToolPanel({
+export const ToolPanel = React.memo(function ToolPanel({
   sessionId,
   color,
   size,
@@ -656,7 +673,7 @@ export function ToolPanel({
   canEdit = true,
   isOwner = true,
 }: ToolPanelProps) {
-  const { userId, isLoaded, isSignedIn, user } = useAuthState()
+  const { isLoaded, isSignedIn } = useAuthState()
   const { setIsMouseOverToolbox } = useClipboardContext()
   const [internalSelectedTool, setInternalSelectedTool] = React.useState('brush')
   const selectedTool = externalSelectedTool || internalSelectedTool
@@ -666,20 +683,6 @@ export function ToolPanel({
   
   // If auth is disabled, treat user as signed in
   const effectiveIsSignedIn = authDisabled || isSignedIn
-  
-  // Debug logging
-  React.useEffect(() => {
-    // console.log('[ToolPanel] Auth state:', {
-    //   userId,
-    //   isLoaded,
-    //   isSignedIn,
-    //   effectiveIsSignedIn,
-    //   authDisabled,
-    //   userEmail: user?.primaryEmailAddress?.emailAddress,
-    //   hasUser: !!user,
-    //   VITE_AUTH_DISABLED: import.meta.env.VITE_AUTH_DISABLED
-    // })
-  }, [userId, isLoaded, isSignedIn, effectiveIsSignedIn, authDisabled, user])
   const [isCollapsed, setIsCollapsed] = React.useState(false)
   const [showMenu, setShowMenu] = React.useState(false)
   const [showAuthModal, setShowAuthModal] = React.useState(false)
@@ -714,6 +717,11 @@ export function ToolPanel({
   const [draggingDetached, setDraggingDetached] = React.useState<null | { id: TabId; offsetX: number; offsetY: number }>(null)
   const [autoCollapsed, setAutoCollapsed] = React.useState(false)
   const { isLibraryModalOpen, openLibrary, closeLibrary } = useLibrary()
+  // Keep LibraryModal mounted after first open so its delete-undo state survives closing it
+  const [libraryMounted, setLibraryMounted] = React.useState(false)
+  React.useEffect(() => {
+    if (isLibraryModalOpen) setLibraryMounted(true)
+  }, [isLibraryModalOpen])
   const [showBrushSettings, setShowBrushSettings] = React.useState(false)
   const [confirmingClear, setConfirmingClear] = React.useState(false)
   const clearConfirmTimeoutRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -740,7 +748,7 @@ export function ToolPanel({
   // Drag functionality state
   const [isDragging, setIsDragging] = React.useState(false)
   const [position, setPosition] = React.useState({ x: 24, y: 200 })
-  const [dragOffset, setDragOffset] = React.useState({ x: 0, y: 0 })
+  const dragOffsetRef = React.useRef({ x: 0, y: 0 })
   const panelRef = React.useRef<HTMLDivElement>(null)
   const menuRef = React.useRef<HTMLDivElement>(null)
 
@@ -768,66 +776,48 @@ export function ToolPanel({
   // Handle drag start
   const handleDragStart = React.useCallback((e: React.MouseEvent | React.TouchEvent) => {
     e.preventDefault()
-    setIsDragging(true)
-    
     const clientX = 'touches' in e ? e.touches[0].clientX : e.clientX
     const clientY = 'touches' in e ? e.touches[0].clientY : e.clientY
     
     if (panelRef.current) {
       const rect = panelRef.current.getBoundingClientRect()
-      setDragOffset({
+      dragOffsetRef.current = {
         x: clientX - rect.left,
         y: clientY - rect.top
-      })
-    }
-  }, [])
-
-  // Handle drag move
-  const handleDragMove = React.useCallback((e: MouseEvent | TouchEvent) => {
-    if (!isDragging) return
-    
-    const clientX = 'touches' in e ? e.touches[0].clientX : e.clientX
-    const clientY = 'touches' in e ? e.touches[0].clientY : e.clientY
-    
-    const newX = clientX - dragOffset.x
-    const newY = clientY - dragOffset.y
-    
-    // Keep panel within viewport bounds
-    const maxX = window.innerWidth - (panelRef.current?.offsetWidth || 200)
-    const maxY = window.innerHeight - (panelRef.current?.offsetHeight || 300)
-    
-    setPosition({
-      x: Math.max(0, Math.min(newX, maxX)),
-      y: Math.max(0, Math.min(newY, maxY))
-    })
-  }, [isDragging, dragOffset])
-
-  // Handle drag end
-  const handleDragEnd = React.useCallback(() => {
-    setIsDragging(false)
-  }, [])
-
-  // Add event listeners for drag
-  React.useEffect(() => {
-    if (isDragging) {
-      const handleMouseMove = (e: MouseEvent) => handleDragMove(e)
-      const handleMouseUp = () => handleDragEnd()
-      const handleTouchMove = (e: TouchEvent) => handleDragMove(e)
-      const handleTouchEnd = () => handleDragEnd()
-
-      document.addEventListener('mousemove', handleMouseMove)
-      document.addEventListener('mouseup', handleMouseUp)
-      document.addEventListener('touchmove', handleTouchMove, { passive: false })
-      document.addEventListener('touchend', handleTouchEnd)
-
-      return () => {
-        document.removeEventListener('mousemove', handleMouseMove)
-        document.removeEventListener('mouseup', handleMouseUp)
-        document.removeEventListener('touchmove', handleTouchMove)
-        document.removeEventListener('touchend', handleTouchEnd)
       }
     }
-  }, [isDragging, handleDragMove, handleDragEnd])
+    setIsDragging(true)
+  }, [])
+
+  // Add event listeners once per drag gesture
+  React.useEffect(() => {
+    if (!isDragging) return
+    const handleMove = (e: MouseEvent | TouchEvent) => {
+      const clientX = 'touches' in e ? e.touches[0].clientX : e.clientX
+      const clientY = 'touches' in e ? e.touches[0].clientY : e.clientY
+      const newX = clientX - dragOffsetRef.current.x
+      const newY = clientY - dragOffsetRef.current.y
+      const maxX = window.innerWidth - (panelRef.current?.offsetWidth || 200)
+      const maxY = window.innerHeight - (panelRef.current?.offsetHeight || 300)
+      setPosition({
+        x: Math.max(0, Math.min(newX, maxX)),
+        y: Math.max(0, Math.min(newY, maxY))
+      })
+    }
+    const handleEnd = () => setIsDragging(false)
+
+    document.addEventListener('mousemove', handleMove)
+    document.addEventListener('mouseup', handleEnd)
+    document.addEventListener('touchmove', handleMove, { passive: false })
+    document.addEventListener('touchend', handleEnd)
+
+    return () => {
+      document.removeEventListener('mousemove', handleMove)
+      document.removeEventListener('mouseup', handleEnd)
+      document.removeEventListener('touchmove', handleMove)
+      document.removeEventListener('touchend', handleEnd)
+    }
+  }, [isDragging])
 
   // Update position when window resizes
   React.useEffect(() => {
@@ -906,31 +896,7 @@ export function ToolPanel({
     } else {
       setInternalSelectedTool(toolId)
     }
-  }, [canEdit, onToolChange, onImageUpload, onAIGenerate, effectiveIsSignedIn, authDisabled])
-
-  // Keyboard shortcuts for tools
-  React.useEffect(() => {
-    if (!canEdit) return
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
-        return
-      }
-      
-      const key = e.key.toUpperCase()
-      const tool = tools.find(t => t.keyboardShortcut === key)
-      
-      if (tool) {
-        // Skip AI tool if not authenticated
-        if (tool.id === 'ai' && !effectiveIsSignedIn) {
-          return
-        }
-        handleToolSelect(tool.id)
-      }
-    }
-    
-    window.addEventListener('keydown', handleKeyDown)
-    return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [canEdit, handleToolSelect, effectiveIsSignedIn])
+  }, [canEdit, onToolChange, onImageUpload, onAIGenerate, effectiveIsSignedIn])
 
   // Handle menu open/close. If already open, close. Otherwise open and position.
   const handleMenuToggle = React.useCallback((e: React.MouseEvent) => {
@@ -1161,9 +1127,19 @@ export function ToolPanel({
     </>
   ), [canEdit, isOwner, selectedTool, handleToolSelect, effectiveIsSignedIn, color, onColorChange, colorMode, onColorModeChange, size, onSizeChange, opacity, onOpacityChange, onUndo, canUndo, onRedo, canRedo, confirmingClear, handleClearClick, isClearing, onExport, isExporting, brushSettings, onBrushSettingsChange])
 
+  // Precompute sorted layers and paint layer count once per layers change
+  const sortedLayersDesc = React.useMemo(
+    () => [...layers].sort((a, b) => b.order - a.order),
+    [layers],
+  )
+  const paintLayerCount = React.useMemo(
+    () => layers.reduce((count, l) => count + (l.type === 'paint' || l.type === 'stroke' ? 1 : 0), 0),
+    [layers],
+  )
+
   const renderLayersTab = React.useCallback(() => (
     <div className="space-y-2">
-      {layers.length === 0 ? (
+      {sortedLayersDesc.length === 0 ? (
         <p className="text-xs text-white/60 text-center py-4">No layers yet</p>
       ) : (
         <>
@@ -1181,7 +1157,7 @@ export function ToolPanel({
             )}
           </div>
           <div className="space-y-1 max-h-[300px] overflow-y-auto">
-            {[...layers].sort((a, b) => b.order - a.order).map((layer, index) => (
+            {sortedLayersDesc.map((layer, index) => (
               <LayerItem
                 key={layer.id}
                 layer={layer}
@@ -1197,10 +1173,10 @@ export function ToolPanel({
                   }
                 }}
                 onOpacityChange={(opacity) => onLayerOpacityChange?.(layer.id, opacity)}
-                totalLayers={layers.length}
+                totalLayers={sortedLayersDesc.length}
                 isTopLayer={index === 0}
-                isBottomLayer={index === [...layers].sort((a, b) => b.order - a.order).length - 1}
-                isOnlyPaintLayer={(layer.type === 'paint' || layer.type === 'stroke') && layers.filter(l => l.type === 'paint' || l.type === 'stroke').length <= 1}
+                isBottomLayer={index === sortedLayersDesc.length - 1}
+                isOnlyPaintLayer={(layer.type === 'paint' || layer.type === 'stroke') && paintLayerCount <= 1}
                 readOnly={!canEdit}
                 canDelete={isOwner}
               />
@@ -1209,7 +1185,7 @@ export function ToolPanel({
         </>
       )}
     </div>
-  ), [canEdit, isOwner, layers, onCreatePaintLayer, activeLayerId, onActiveLayerChange, onLayerVisibilityChange, onLayerDelete, onLayerReorder, onLayerOpacityChange])
+  ), [canEdit, isOwner, sortedLayersDesc, paintLayerCount, onCreatePaintLayer, activeLayerId, onActiveLayerChange, onLayerVisibilityChange, onLayerDelete, onLayerReorder, onLayerOpacityChange])
 
   const renderAITab = React.useCallback(() => (
     <div className="space-y-2">
@@ -1485,64 +1461,68 @@ export function ToolPanel({
       )}
       
       {/* Floating detached tabs */}
-      {detachedTabs['tools'] && (
-        <DraggableWindow
-          title="Tools"
-          position={detachedTabs['tools']!}
-          onMove={(p) => setDetachedTabs(prev => ({ ...prev, tools: p }))}
-          onDragEnd={(_, rect) => {
-            const panel = panelRef.current?.getBoundingClientRect()
-            if (rect && panel && rectsOverlap(rect, panel)) {
-              setDetachedTabs(prev => { const n = { ...prev }; delete (n as any)['tools']; return n })
-              setActiveTab('tools')
-            }
-          }}
-          onDock={() => setDetachedTabs(prev => { const n = { ...prev }; delete (n as any)['tools']; return n })}
-          onMouseOverToolbox={setIsMouseOverToolbox}
-          width={220}
-        >
-          {renderToolsTab()}
-        </DraggableWindow>
-      )}
+      {(detachedTabs['tools'] || detachedTabs['layers'] || detachedTabs['ai']) && (
+        <Suspense fallback={null}>
+          {detachedTabs['tools'] && (
+            <DraggableWindow
+              title="Tools"
+              position={detachedTabs['tools']!}
+              onMove={(p) => setDetachedTabs(prev => ({ ...prev, tools: p }))}
+              onDragEnd={(_, rect) => {
+                const panel = panelRef.current?.getBoundingClientRect()
+                if (rect && panel && rectsOverlap(rect, panel)) {
+                  setDetachedTabs(prev => { const n = { ...prev }; delete (n as any)['tools']; return n })
+                  setActiveTab('tools')
+                }
+              }}
+              onDock={() => setDetachedTabs(prev => { const n = { ...prev }; delete (n as any)['tools']; return n })}
+              onMouseOverToolbox={setIsMouseOverToolbox}
+              width={220}
+            >
+              {renderToolsTab()}
+            </DraggableWindow>
+          )}
 
-      {detachedTabs['layers'] && (
-        <DraggableWindow
-          title="Layers"
-          position={detachedTabs['layers']!}
-          onMove={(p) => setDetachedTabs(prev => ({ ...prev, layers: p }))}
-          onDragEnd={(_, rect) => {
-            const panel = panelRef.current?.getBoundingClientRect()
-            if (rect && panel && rectsOverlap(rect, panel)) {
-              setDetachedTabs(prev => { const n = { ...prev }; delete (n as any)['layers']; return n })
-              setActiveTab('layers')
-            }
-          }}
-          onDock={() => setDetachedTabs(prev => { const n = { ...prev }; delete (n as any)['layers']; return n })}
-          onMouseOverToolbox={setIsMouseOverToolbox}
-          width={220}
-        >
-          {renderLayersTab()}
-        </DraggableWindow>
-      )}
+          {detachedTabs['layers'] && (
+            <DraggableWindow
+              title="Layers"
+              position={detachedTabs['layers']!}
+              onMove={(p) => setDetachedTabs(prev => ({ ...prev, layers: p }))}
+              onDragEnd={(_, rect) => {
+                const panel = panelRef.current?.getBoundingClientRect()
+                if (rect && panel && rectsOverlap(rect, panel)) {
+                  setDetachedTabs(prev => { const n = { ...prev }; delete (n as any)['layers']; return n })
+                  setActiveTab('layers')
+                }
+              }}
+              onDock={() => setDetachedTabs(prev => { const n = { ...prev }; delete (n as any)['layers']; return n })}
+              onMouseOverToolbox={setIsMouseOverToolbox}
+              width={220}
+            >
+              {renderLayersTab()}
+            </DraggableWindow>
+          )}
 
-      {detachedTabs['ai'] && (
-        <DraggableWindow
-          title="AI"
-          position={detachedTabs['ai']!}
-          onMove={(p) => setDetachedTabs(prev => ({ ...prev, ai: p }))}
-          onDragEnd={(_, rect) => {
-            const panel = panelRef.current?.getBoundingClientRect()
-            if (rect && panel && rectsOverlap(rect, panel)) {
-              setDetachedTabs(prev => { const n = { ...prev }; delete (n as any)['ai']; return n })
-              setActiveTab('ai')
-            }
-          }}
-          onDock={() => setDetachedTabs(prev => { const n = { ...prev }; delete (n as any)['ai']; return n })}
-          onMouseOverToolbox={setIsMouseOverToolbox}
-          width={220}
-        >
-          {renderAITab()}
-        </DraggableWindow>
+          {detachedTabs['ai'] && (
+            <DraggableWindow
+              title="AI"
+              position={detachedTabs['ai']!}
+              onMove={(p) => setDetachedTabs(prev => ({ ...prev, ai: p }))}
+              onDragEnd={(_, rect) => {
+                const panel = panelRef.current?.getBoundingClientRect()
+                if (rect && panel && rectsOverlap(rect, panel)) {
+                  setDetachedTabs(prev => { const n = { ...prev }; delete (n as any)['ai']; return n })
+                  setActiveTab('ai')
+                }
+              }}
+              onDock={() => setDetachedTabs(prev => { const n = { ...prev }; delete (n as any)['ai']; return n })}
+              onMouseOverToolbox={setIsMouseOverToolbox}
+              width={220}
+            >
+              {renderAITab()}
+            </DraggableWindow>
+          )}
+        </Suspense>
       )}
 
       {/* Auth Modal - Only show if auth is not disabled */}
@@ -1559,33 +1539,49 @@ export function ToolPanel({
             tabIndex={-1}
             onClick={() => setShowAuthModal(true)}
           />
-          <AuthModal
-            isOpen={showAuthModal}
-            onClose={() => setShowAuthModal(false)}
-          />
+          {showAuthModal && (
+            <Suspense fallback={null}>
+              <AuthModal
+                isOpen={showAuthModal}
+                onClose={() => setShowAuthModal(false)}
+              />
+            </Suspense>
+          )}
         </>
       )}
-      <LibraryModal
-        isOpen={isLibraryModalOpen}
-        onClose={closeLibrary}
-        onCreateNew={onNewCanvas ?? startNewCanvas}
-        onOpenSession={onOpenSession}
-      />
-      <GuestRecentModal
-        isOpen={showGuestRecent}
-        onClose={() => setShowGuestRecent(false)}
-      />
-      {showShareModal && sessionId && (
-        <ShareModal isOpen={showShareModal} onClose={() => setShowShareModal(false)} sessionId={sessionId} />
+      {(isLibraryModalOpen || libraryMounted) && (
+        <Suspense fallback={null}>
+          <LibraryModal
+            isOpen={isLibraryModalOpen}
+            onClose={closeLibrary}
+            onCreateNew={onNewCanvas ?? startNewCanvas}
+            onOpenSession={onOpenSession}
+          />
+        </Suspense>
       )}
-      {brushSettings && onBrushSettingsChange && (
-        <BrushSettingsModal
-          isOpen={showBrushSettings}
-          onClose={() => setShowBrushSettings(false)}
-          settings={brushSettings}
-          onSettingsChange={onBrushSettingsChange}
-        />
+      {showGuestRecent && (
+        <Suspense fallback={null}>
+          <GuestRecentModal
+            isOpen={showGuestRecent}
+            onClose={() => setShowGuestRecent(false)}
+          />
+        </Suspense>
+      )}
+      {showShareModal && sessionId && (
+        <Suspense fallback={null}>
+          <ShareModal isOpen={showShareModal} onClose={() => setShowShareModal(false)} sessionId={sessionId} />
+        </Suspense>
+      )}
+      {showBrushSettings && brushSettings && onBrushSettingsChange && (
+        <Suspense fallback={null}>
+          <BrushSettingsModal
+            isOpen={showBrushSettings}
+            onClose={() => setShowBrushSettings(false)}
+            settings={brushSettings}
+            onSettingsChange={onBrushSettingsChange}
+          />
+        </Suspense>
       )}
     </div>
   )
-}
+})

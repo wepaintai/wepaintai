@@ -199,3 +199,91 @@ describe('P2PManager after destroy', () => {
     expect(onPeerConnected).toHaveBeenCalledTimes(1)
   })
 })
+
+describe('P2PManager signal retry (watchQuery mode)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  function makeWatchManager() {
+    const signals = [{ id: 'sig_1', fromPeerId: 'peer', type: 'answer' as const, data: {} }]
+    let current: unknown = signals
+    let throwOnRead = false
+    const watch = {
+      localQueryResult: vi.fn(() => {
+        if (throwOnRead) throw new Error('unauthorized')
+        return current
+      }),
+      onUpdate: vi.fn(() => () => {}),
+    }
+    let deleteFailures = 1
+    const mutation = vi.fn(async (_fn: unknown, args: Record<string, unknown>) => {
+      if ('signalIds' in args) {
+        if (deleteFailures-- > 0) throw new Error('network blip')
+        current = []
+        return null
+      }
+      return { peers: [], mode: 'mesh' as const }
+    })
+    const convexClient = {
+      mutation,
+      query: vi.fn(async () => []),
+      watchQuery: vi.fn(() => watch),
+    } as unknown as ConvexReactClient
+    const manager = new P2PManager({
+      sessionId: 'session_r' as Id<'paintingSessions'>,
+      peerId: 'me',
+      convexClient,
+    })
+    const handleSignal = vi.fn(async () => {})
+    ;(manager as unknown as { handleSignal: typeof handleSignal }).handleSignal = handleSignal
+    return {
+      manager,
+      mutation,
+      handleSignal,
+      watch,
+      setThrowOnRead: (v: boolean) => {
+        throwOnRead = v
+      },
+    }
+  }
+
+  const deleteCalls = (mutation: ReturnType<typeof vi.fn>) =>
+    mutation.mock.calls.filter(([, args]) => 'signalIds' in (args as object))
+
+  test('a failed delete is retried without re-applying the signal', async () => {
+    const { manager, mutation, handleSignal } = makeWatchManager()
+    await manager.init()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(handleSignal).toHaveBeenCalledTimes(1)
+    expect(deleteCalls(mutation)).toHaveLength(1)
+
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(deleteCalls(mutation)).toHaveLength(2)
+    expect(handleSignal).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(deleteCalls(mutation)).toHaveLength(2)
+    await manager.destroy()
+  })
+
+  test('a query error inside the subscription callback is caught', async () => {
+    const { manager, watch, setThrowOnRead } = makeWatchManager()
+    await manager.init()
+    const onUpdate = (watch.onUpdate.mock.calls[0] as unknown as [() => void])[0]
+    expect(onUpdate).toBeTypeOf('function')
+
+    setThrowOnRead(true)
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const readsBefore = watch.localQueryResult.mock.calls.length
+    expect(() => onUpdate()).not.toThrow()
+    expect(watch.localQueryResult.mock.calls.length).toBe(readsBefore + 1)
+    expect(errorSpy).toHaveBeenCalledWith('Signal subscription error:', expect.any(Error))
+    errorSpy.mockRestore()
+    await manager.destroy()
+  })
+})

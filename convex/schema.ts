@@ -64,6 +64,8 @@ const schema = defineSchema({
     // session can't starve the others.
     purgeTurn: v.optional(v.number()),
   }).index("by_creator", ["createdBy"])
+    .index("by_creator_deleted", ["createdBy", "deletedAt"])
+    .index("by_public_deleted", ["isPublic", "deletedAt"])
     .index("by_deleted", ["deletedAt"])
     .index("by_purge_started_deleted", ["purgeStartedAt", "deletedAt"])
     .index("by_purge_turn", ["purgeTurn"]),
@@ -103,6 +105,8 @@ const schema = defineSchema({
     // unauthenticated sendBeacon leave. Never returned to other clients.
     leaveToken: v.optional(v.string()),
   }).index("by_session", ["sessionId"])
+    .index("by_session_last_seen", ["sessionId", "lastSeen"])
+    .index("by_last_seen", ["lastSeen"])
     .index("by_user_session", ["userId", "sessionId"])
     .index("by_guest_session", ["guestId", "sessionId"]),
 
@@ -123,6 +127,8 @@ const schema = defineSchema({
     colorMode: v.optional(v.union(v.literal("solid"), v.literal("rainbow"))), // Color mode for special effects
     lastUpdated: v.number(),
   }).index("by_session", ["sessionId"])
+    .index("by_session_last_updated", ["sessionId", "lastUpdated"])
+    .index("by_last_updated", ["lastUpdated"])
     .index("by_user_session", ["userId", "sessionId"])
     .index("by_guest_session", ["guestId", "sessionId"]),
 
@@ -167,6 +173,7 @@ const schema = defineSchema({
     timestamp: v.number(),
   })
   .index("by_session_to", ["sessionId", "toPeerId"])
+  .index("by_session_from", ["sessionId", "fromPeerId"])
   .index("by_timestamp", ["timestamp"]),
 
   // Uploaded images for sessions
@@ -254,6 +261,7 @@ const schema = defineSchema({
       style: v.optional(v.string()),
     })),
   }).index("by_session", ["sessionId"])
+    .index("by_session_status", ["sessionId", "status"])
     .index("by_generated_image", ["generatedImageId"])
     .index("by_canvas_snapshot", ["canvasSnapshotId"])
     .index("by_status_created", ["status", "createdAt"])

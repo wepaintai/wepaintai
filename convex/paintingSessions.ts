@@ -248,11 +248,8 @@ export const listRecentSessions = query({
   handler: async (ctx) => {
     const sessions = await ctx.db
       .query("paintingSessions")
-      .filter((q) =>
-        q.and(
-          q.eq(q.field("isPublic"), true),
-          q.eq(q.field("deletedAt"), undefined),
-        ),
+      .withIndex("by_public_deleted", (q) =>
+        q.eq("isPublic", true).eq("deletedAt", undefined)
       )
       .order("desc")
       .take(20);
@@ -286,14 +283,13 @@ export const getUserSessions = query({
     // grant ownership and must not expose that canvas in My Library.
     // The index avoids scanning every session doc, which is especially
     // important while thumbnails are stored inline.
-    const ownedSessions = await ctx.db
+    const sessions = await ctx.db
       .query("paintingSessions")
-      .withIndex("by_creator", (q) => q.eq("createdBy", user._id))
+      .withIndex("by_creator_deleted", (q) =>
+        q.eq("createdBy", user._id).eq("deletedAt", undefined)
+      )
       .order("desc")
       .collect();
-    const sessions = ownedSessions.filter(
-      (session) => session.deletedAt === undefined,
-    );
 
     // Sort by lastModified (fallback to creation time), desc
     sessions.sort((a, b) => {
