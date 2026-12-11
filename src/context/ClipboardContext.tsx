@@ -1,11 +1,11 @@
-import React, { createContext, useContext, useState, ReactNode } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, ReactNode } from 'react';
 
 type ClipboardContextValue = {
-  isMouseOverCanvas: boolean;
+  isMouseOverCanvasRef: React.MutableRefObject<boolean>;
   setIsMouseOverCanvas: (value: boolean) => void;
-  isMouseOverToolbox: boolean;
+  isMouseOverToolboxRef: React.MutableRefObject<boolean>;
   setIsMouseOverToolbox: (value: boolean) => void;
-  isAIModalOpen: boolean;
+  isAIModalOpenRef: React.MutableRefObject<boolean>;
 };
 
 const ClipboardContext = createContext<ClipboardContextValue | null>(null);
@@ -25,19 +25,37 @@ export function ClipboardProvider({
   children: ReactNode;
   isAIModalOpen: boolean;
 }) {
-  const [isMouseOverCanvas, setIsMouseOverCanvas] = useState(false);
-  const [isMouseOverToolbox, setIsMouseOverToolbox] = useState(false);
+  // Store hover/modal flags in refs so mouseenter/mouseleave transitions
+  // never trigger React re-renders of the entire canvas or toolbox trees.
+  const isMouseOverCanvasRef = useRef(false);
+  const isMouseOverToolboxRef = useRef(false);
+  const isAIModalOpenRef = useRef(isAIModalOpen);
+
+  useEffect(() => {
+    isAIModalOpenRef.current = isAIModalOpen;
+  }, [isAIModalOpen]);
+
+  const setIsMouseOverCanvas = useCallback((value: boolean) => {
+    isMouseOverCanvasRef.current = value;
+  }, []);
+
+  const setIsMouseOverToolbox = useCallback((value: boolean) => {
+    isMouseOverToolboxRef.current = value;
+  }, []);
+
+  const value = useMemo<ClipboardContextValue>(
+    () => ({
+      isMouseOverCanvasRef,
+      setIsMouseOverCanvas,
+      isMouseOverToolboxRef,
+      setIsMouseOverToolbox,
+      isAIModalOpenRef,
+    }),
+    [setIsMouseOverCanvas, setIsMouseOverToolbox],
+  );
 
   return (
-    <ClipboardContext.Provider
-      value={{
-        isMouseOverCanvas,
-        setIsMouseOverCanvas,
-        isMouseOverToolbox,
-        setIsMouseOverToolbox,
-        isAIModalOpen,
-      }}
-    >
+    <ClipboardContext.Provider value={value}>
       {children}
     </ClipboardContext.Provider>
   );

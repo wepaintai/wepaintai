@@ -1,5 +1,21 @@
 export const GUEST_KEYS_STORAGE = 'wepaint_guest_keys_v1'
 
+// Parse cache keyed by the exact raw localStorage string so external mutations
+// (cross-tab updates, localStorage.clear() in tests) automatically invalidate it.
+let cachedGuestKeysRaw: string | null | undefined = undefined
+let cachedGuestKeysMap: Record<string, string> = {}
+
+function readGuestKeysMap(): Record<string, string> {
+  const raw = window.localStorage.getItem(GUEST_KEYS_STORAGE)
+  if (raw === cachedGuestKeysRaw) {
+    return cachedGuestKeysMap
+  }
+  const parsed: Record<string, string> = raw ? JSON.parse(raw) : {}
+  cachedGuestKeysRaw = raw
+  cachedGuestKeysMap = parsed
+  return parsed
+}
+
 export function generateGuestKey(): string {
   if (typeof window !== 'undefined' && 'crypto' in window && (window.crypto as any).getRandomValues) {
     const arr = new Uint8Array(16)
@@ -12,19 +28,18 @@ export function generateGuestKey(): string {
 export function setGuestKey(sessionId: string, key: string) {
   if (typeof window === 'undefined') return
   try {
-    const raw = window.localStorage.getItem(GUEST_KEYS_STORAGE)
-    const map = raw ? JSON.parse(raw) : {}
-    map[sessionId] = key
-    window.localStorage.setItem(GUEST_KEYS_STORAGE, JSON.stringify(map))
+    const map = { ...readGuestKeysMap(), [sessionId]: key }
+    const serialized = JSON.stringify(map)
+    window.localStorage.setItem(GUEST_KEYS_STORAGE, serialized)
+    cachedGuestKeysRaw = serialized
+    cachedGuestKeysMap = map
   } catch {}
 }
 
 export function getGuestKey(sessionId: string | null | undefined): string | null {
   if (!sessionId || typeof window === 'undefined') return null
   try {
-    const raw = window.localStorage.getItem(GUEST_KEYS_STORAGE)
-    const map = raw ? JSON.parse(raw) : {}
-    return map[sessionId] || null
+    return readGuestKeysMap()[sessionId] || null
   } catch {
     return null
   }
@@ -33,11 +48,14 @@ export function getGuestKey(sessionId: string | null | undefined): string | null
 export function removeGuestKey(sessionId: string) {
   if (typeof window === 'undefined') return
   try {
-    const raw = window.localStorage.getItem(GUEST_KEYS_STORAGE)
-    const map = raw ? JSON.parse(raw) : {}
-    if (map[sessionId]) {
-      delete map[sessionId]
-      window.localStorage.setItem(GUEST_KEYS_STORAGE, JSON.stringify(map))
+    const current = readGuestKeysMap()
+    if (current[sessionId]) {
+      const next = { ...current }
+      delete next[sessionId]
+      const serialized = JSON.stringify(next)
+      window.localStorage.setItem(GUEST_KEYS_STORAGE, serialized)
+      cachedGuestKeysRaw = serialized
+      cachedGuestKeysMap = next
     }
   } catch {}
 }

@@ -44,6 +44,8 @@ export class P2PManager {
   private guestKey?: string;
   private editKey?: string;
   private pollingInterval: ReturnType<typeof setInterval> | null = null;
+  private signalUnsubscribe: (() => void) | null = null;
+  private processingSignalIds = new Set<string>();
   private destroyed = false;
   private cursorSendIntervalMs: number;
   private lastCursorSentAt = Number.NEGATIVE_INFINITY;
@@ -221,16 +223,7 @@ export class P2PManager {
         this.metrics.bytesTransferred += data.byteLength;
         
         if (packet.t === 'pt') {
-          console.log('📥 P2P: Received stroke packet', { 
-            from: peerId, 
-            strokeId: packet.id,
-            x: packet.x,
-            y: packet.y,
-            pressure: packet.p
-          });
           p2pLogger.logP2P('receivePacket', { from: peerId, strokeId: packet.id });
-        } else if (packet.t === 'cu') {
-          // Don't log cursor packets (too frequent)
         }
         
         this.onPacketReceived?.(peerId, packet);
@@ -260,52 +253,100 @@ export class P2PManager {
   }
 
   /**
-   * Start polling for signaling messages
+   * Process a batch of signaling messages and delete them once handled.
+   * Deduplicates via processingSignalIds so overlapping reactive updates
+   * never process the same signal twice.
    */
-  private startSignalPolling(): void {
-    if (this.destroyed || this.pollingInterval) {
-      return;
+  private async processSignals(
+    signals: Array<{
+      id: Id<"webrtcSignals">;
+      fromPeerId: string;
+      type: 'offer' | 'answer' | 'ice-candidate';
+      data: any;
+    }>
+  ): Promise<void> {
+    if (this.destroyed || signals.length === 0) return;
+
+    const freshSignals = signals.filter((s) => !this.processingSignalIds.has(s.id));
+    if (freshSignals.length === 0) return;
+
+    for (const s of freshSignals) {
+      this.processingSignalIds.add(s.id);
     }
-    this.pollingInterval = setInterval(async () => {
-      if (this.destroyed) {
-        return;
+
+    try {
+      const processedIds: Id<"webrtcSignals">[] = [];
+      for (const signal of freshSignals) {
+        if (this.destroyed) {
+          return;
+        }
+        await this.handleSignal(signal);
+        processedIds.push(signal.id);
       }
-      try {
-        const signals = await this.convexClient.query(api.webrtc.getSignals, {
+
+      if (processedIds.length > 0 && !this.destroyed) {
+        await this.convexClient.mutation(api.webrtc.deleteSignals, {
+          signalIds: processedIds,
           sessionId: this.sessionId,
           peerId: this.peerId,
           guestKey: this.guestKey,
           editKey: this.editKey,
         });
+      }
+    } catch (error) {
+      console.error('Signal handling error:', error);
+    } finally {
+      for (const s of freshSignals) {
+        this.processingSignalIds.delete(s.id);
+      }
+    }
+  }
 
+  /**
+   * Subscribe to incoming signaling messages via Convex reactive watchQuery
+   * (zero idle polling RPCs), falling back to interval polling only when
+   * watchQuery is unavailable (e.g. minimal unit-test mocks).
+   */
+  private startSignalPolling(): void {
+    if (this.destroyed || this.pollingInterval || this.signalUnsubscribe) {
+      return;
+    }
+
+    const signalArgs = {
+      sessionId: this.sessionId,
+      peerId: this.peerId,
+      guestKey: this.guestKey,
+      editKey: this.editKey,
+    };
+
+    if (typeof this.convexClient.watchQuery === 'function') {
+      const watch = this.convexClient.watchQuery(api.webrtc.getSignals, signalArgs);
+      const handleUpdate = () => {
+        if (this.destroyed) return;
+        const signals = watch.localQueryResult();
+        if (signals && signals.length > 0) {
+          void this.processSignals(signals);
+        }
+      };
+      this.signalUnsubscribe = watch.onUpdate(handleUpdate);
+      handleUpdate();
+      return;
+    }
+
+    this.pollingInterval = setInterval(async () => {
+      if (this.destroyed) {
+        return;
+      }
+      try {
+        const signals = await this.convexClient.query(api.webrtc.getSignals, signalArgs);
         if (this.destroyed) {
           return;
         }
-
-        if (signals.length > 0) {
-          // Process signals
-          console.log(`📨 P2P: Received ${signals.length} signals`);
-          for (const signal of signals) {
-            if (this.destroyed) {
-              return;
-            }
-            await this.handleSignal(signal);
-          }
-          
-          // Delete processed signals
-          const signalIds = signals.map(s => s.id);
-          await this.convexClient.mutation(api.webrtc.deleteSignals, {
-            signalIds,
-            sessionId: this.sessionId,
-            peerId: this.peerId,
-            guestKey: this.guestKey,
-            editKey: this.editKey,
-          });
-        }
+        await this.processSignals(signals);
       } catch (error) {
         console.error('Signal polling error:', error);
       }
-    }, 1000); // Poll every second
+    }, 1000);
   }
 
   /**
@@ -462,11 +503,16 @@ export class P2PManager {
     }
     this.pendingCursorPacket = null;
 
-    // Stop polling
+    // Stop signal subscription or fallback polling
+    if (this.signalUnsubscribe) {
+      this.signalUnsubscribe();
+      this.signalUnsubscribe = null;
+    }
     if (this.pollingInterval) {
       clearInterval(this.pollingInterval);
       this.pollingInterval = null;
     }
+    this.processingSignalIds.clear();
 
     // Close all peer connections
     for (const peer of this.peers.values()) {

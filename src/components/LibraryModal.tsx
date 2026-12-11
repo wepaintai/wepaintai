@@ -30,8 +30,10 @@ export function LibraryModal({ isOpen, onClose, onCreateNew, onOpenSession }: Li
   const [deletingSessionId, setDeletingSessionId] = React.useState<Id<"paintingSessions"> | null>(null)
   const [recentlyDeleted, setRecentlyDeleted] = React.useState<{ sessionId: Id<"paintingSessions">; name: string } | null>(null)
   const undoTimeoutRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
+  const deleteConfirmTimeoutRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
 
-  const sessions = useQuery(api.paintingSessions.getUserSessions) ?? []
+  // Only subscribe to user sessions (which include base64 thumbnails) while the modal is open
+  const sessions = useQuery(api.paintingSessions.getUserSessions, isOpen ? {} : 'skip') ?? []
   const updateSessionName = useMutation(api.paintingSessions.updateSessionName)
   const deleteSession = useMutation(api.paintingSessions.deleteSession)
   const restoreSession = useMutation(api.paintingSessions.restoreSession)
@@ -39,12 +41,17 @@ export function LibraryModal({ isOpen, onClose, onCreateNew, onOpenSession }: Li
 
   React.useEffect(() => () => {
     if (undoTimeoutRef.current) clearTimeout(undoTimeoutRef.current)
+    if (deleteConfirmTimeoutRef.current) clearTimeout(deleteConfirmTimeoutRef.current)
   }, [])
 
-  const filteredSessions = sessions.filter((session: SessionWithThumbnail) => {
-    const name = session.name || 'Untitled'
-    return name.toLowerCase().includes(searchQuery.toLowerCase())
-  })
+  const filteredSessions = React.useMemo(() => {
+    const q = searchQuery.trim().toLowerCase()
+    if (!q) return sessions
+    return sessions.filter((session: SessionWithThumbnail) => {
+      const name = session.name || 'Untitled'
+      return name.toLowerCase().includes(q)
+    })
+  }, [sessions, searchQuery])
 
   const handleOpenSession = (sessionId: Id<"paintingSessions">) => {
     if (onOpenSession) {
@@ -90,8 +97,9 @@ export function LibraryModal({ isOpen, onClose, onCreateNew, onOpenSession }: Li
     } else {
       // First click - set as pending delete
       setDeletingSessionId(sessionId)
+      if (deleteConfirmTimeoutRef.current) clearTimeout(deleteConfirmTimeoutRef.current)
       // Reset after 3 seconds
-      setTimeout(() => setDeletingSessionId(null), 3000)
+      deleteConfirmTimeoutRef.current = setTimeout(() => setDeletingSessionId(null), 3000)
     }
   }
 
@@ -224,6 +232,8 @@ export function LibraryModal({ isOpen, onClose, onCreateNew, onOpenSession }: Li
                       <img
                         src={session.thumbnailUrl}
                         alt={session.name || 'Untitled'}
+                        loading="lazy"
+                        decoding="async"
                         className="w-full h-full object-cover"
                       />
                     ) : (

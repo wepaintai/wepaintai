@@ -1,7 +1,6 @@
-import React, { useRef, useEffect, useState, useCallback, forwardRef, useImperativeHandle, memo } from 'react'
+import React, { useRef, useEffect, useState, useCallback, useMemo, forwardRef, useImperativeHandle, memo } from 'react'
 import { Stage, Layer, Path, Image as KonvaImage, Circle, Text, Group, Arc, Transformer, Line } from 'react-konva'
 import Konva from 'konva'
-import { getStroke } from 'perfect-freehand'
 import type { Stroke, UserPresence } from '../hooks/usePaintingSession'
 import {
   useRemoteCursors,
@@ -25,150 +24,13 @@ import {
 } from '../utils/canvasCapture'
 import { installUnloadGuard, registerUnsavedWorkCounter } from '../lib/unsavedChanges'
 import { reconcilePendingStrokes } from '../utils/pendingStrokes'
-
-const average = (a: number, b: number): number => (a + b) / 2
-
-// Generate a rainbow color based on position along the stroke
-const getRainbowColor = (progress: number): string => {
-  const hue = progress * 360
-  return `hsl(${hue}, 100%, 50%)`
-}
-
-// Memoized stroke component to prevent unnecessary re-renders
-interface StrokePathProps {
-  stroke: Stroke
-  pathData: string
-  strokeData?: any // perfect-freehand stroke data for rainbow rendering
-}
-
-// Component for rendering rainbow strokes as multiple segments
-const RainbowStroke = memo(({ stroke }: { stroke: Stroke }) => {
-  const segments: React.ReactElement[] = []
-  const points = stroke.points
-  
-  if (points.length < 2) return null
-  
-  // Fixed segment length in pixels for consistent rainbow effect
-  const SEGMENT_LENGTH = 15 // Fixed length for each color segment
-  const SEGMENT_OVERLAP = 5 // Overlap between segments for smooth transitions
-  
-  // Track total distance for color progression
-  let totalDistanceTraveled = 0
-  let currentSegmentDistance = 0
-  let segmentStartIdx = 0
-  
-  for (let i = 1; i < points.length; i++) {
-    const dx = points[i].x - points[i - 1].x
-    const dy = points[i].y - points[i - 1].y
-    const distance = Math.sqrt(dx * dx + dy * dy)
-    currentSegmentDistance += distance
-    totalDistanceTraveled += distance
-    
-    // When we've traveled enough distance, create a segment
-    if (currentSegmentDistance >= SEGMENT_LENGTH - SEGMENT_OVERLAP || i === points.length - 1) {
-      const segmentPoints = points.slice(segmentStartIdx, i + 1)
-      
-      if (segmentPoints.length >= 2) {
-        // Calculate color based on total distance traveled
-        const segmentMidDistance = totalDistanceTraveled - (currentSegmentDistance / 2)
-        const colorProgress = (segmentMidDistance / 200) % 1 // Cycle every 200 pixels
-        const color = getRainbowColor(colorProgress)
-        
-        // Use perfect-freehand to get the stroke outline for this segment
-        const options = {
-          size: stroke.brushSize,
-          smoothing: 0.35,
-          thinning: 0.2,
-          streamline: 0.4,
-          easing: (t: number) => t,
-          start: { taper: 0, cap: true },
-          end: { taper: 0, cap: true },
-          last: i === points.length - 1,
-        }
-        
-        const outlinePoints = getStroke(segmentPoints, options)
-        const pathData = getSvgPathFromStroke(outlinePoints)
-        
-        segments.push(
-          <Path
-            key={`${stroke._id}-${segmentStartIdx}`}
-            data={pathData}
-            fill={color}
-            opacity={stroke.opacity}
-            perfectDrawEnabled={false}
-          />
-        )
-      }
-      
-      // Start next segment with overlap
-      segmentStartIdx = Math.max(0, i - 2) // Small overlap
-      currentSegmentDistance = SEGMENT_OVERLAP // Reset segment distance but keep total
-    }
-  }
-  
-  return <>{segments}</>
-})
-
-const StrokePath = memo(({ stroke, pathData }: StrokePathProps) => {
-  if (stroke.isEraser) {
-    console.log('[StrokePath] Rendering eraser stroke:', stroke._id, 'with destination-out')
-  }
-  
-  // If it's a rainbow stroke, use the RainbowStroke component
-  if (stroke.colorMode === 'rainbow' && !stroke.isEraser) {
-    return <RainbowStroke stroke={stroke} />
-  }
-  
-  // Otherwise render as a normal path
-  return (
-    <Path
-      key={stroke._id}
-      data={pathData}
-      fill={stroke.isEraser ? '#000000' : stroke.brushColor}
-      opacity={stroke.opacity}
-      globalCompositeOperation={stroke.isEraser ? 'destination-out' : 'source-over'}
-      perfectDrawEnabled={false}
-    />
-  )
-}, (prevProps, nextProps) => {
-  // Only re-render if stroke data changes
-  return prevProps.stroke._id === nextProps.stroke._id &&
-         prevProps.pathData === nextProps.pathData &&
-         prevProps.stroke.colorMode === nextProps.stroke.colorMode
-})
-
-function getSvgPathFromStroke(points: number[][], closed: boolean = true): string {
-  const len = points.length
-
-  if (len < 4) {
-    return ``
-  }
-
-  let a = points[0]
-  let b = points[1]
-  const c = points[2]
-
-  let result = `M${a[0].toFixed(2)},${a[1].toFixed(2)} Q${b[0].toFixed(
-    2
-  )},${b[1].toFixed(2)} ${average(b[0], c[0]).toFixed(2)},${average(
-    b[1],
-    c[1]
-  ).toFixed(2)} T`
-
-  for (let i = 2, max = len - 1; i < max; i++) {
-    a = points[i]
-    b = points[i + 1]
-    result += `${average(a[0], b[0]).toFixed(2)},${average(a[1], b[1]).toFixed(
-      2
-    )} `
-  }
-
-  if (closed) {
-    result += 'Z'
-  }
-
-  return result
-}
+import {
+  IDENTITY_EASING,
+  getCachedRainbowSegments,
+  getCachedStrokePath,
+  getRainbowColor,
+  type StrokeOptions,
+} from '../utils/strokePathCache'
 
 interface Point {
   x: number
@@ -188,6 +50,150 @@ interface LocalStroke {
   colorMode?: 'solid' | 'rainbow'
   targetLayerId?: string
 }
+
+type StrokeGeometryOptions = Omit<StrokeOptions, 'size' | 'last'>
+
+const RAINBOW_CURSOR_ANGLES = Array.from({ length: 12 }, (_, i) => ({
+  index: i,
+  rotation: i * 30,
+  color: getRainbowColor(i / 12),
+}))
+
+const RainbowSegmentsPath = memo(function RainbowSegmentsPath({
+  idPrefix,
+  points,
+  size,
+  opacity,
+  name,
+  cacheable = true,
+}: {
+  idPrefix: string
+  points: readonly Point[]
+  size: number
+  opacity: number
+  name?: string
+  cacheable?: boolean
+}) {
+  const segments = getCachedRainbowSegments(points, size, cacheable)
+  if (segments.length === 0) return null
+  return (
+    <>
+      {segments.map((seg) => (
+        <Path
+          key={`${idPrefix}-${seg.keyOffset}`}
+          name={name}
+          data={seg.pathData}
+          fill={seg.color}
+          opacity={opacity}
+          listening={false}
+          perfectDrawEnabled={false}
+        />
+      ))}
+    </>
+  )
+})
+
+// Memoized stroke component that computes & caches its own path only when
+// the stroke reference or brush geometry options actually change.
+const StrokePath = memo(function StrokePath({
+  stroke,
+  geometryOptions,
+}: {
+  stroke: Stroke
+  geometryOptions: StrokeGeometryOptions
+}) {
+  if (stroke.colorMode === 'rainbow' && !stroke.isEraser) {
+    return (
+      <RainbowSegmentsPath
+        idPrefix={stroke._id}
+        points={stroke.points}
+        size={stroke.brushSize}
+        opacity={stroke.opacity}
+        cacheable
+      />
+    )
+  }
+
+  const pathData = getCachedStrokePath(stroke.points, {
+    ...geometryOptions,
+    size: stroke.brushSize,
+    last: true,
+  })
+  if (!pathData) return null
+
+  return (
+    <Path
+      data={pathData}
+      fill={stroke.isEraser ? '#000000' : stroke.brushColor}
+      opacity={stroke.opacity}
+      globalCompositeOperation={stroke.isEraser ? 'destination-out' : 'source-over'}
+      listening={false}
+      perfectDrawEnabled={false}
+    />
+  )
+}, (prev, next) =>
+  prev.stroke === next.stroke && prev.geometryOptions === next.geometryOptions
+)
+
+const PersistedStrokes = memo(function PersistedStrokes({
+  strokes,
+  geometryOptions,
+}: {
+  strokes: readonly Stroke[]
+  geometryOptions: StrokeGeometryOptions
+}) {
+  return (
+    <>
+      {strokes.map((stroke) => (
+        <StrokePath key={stroke._id} stroke={stroke} geometryOptions={geometryOptions} />
+      ))}
+    </>
+  )
+})
+
+const PendingLayerStrokes = memo(function PendingLayerStrokes({
+  strokes,
+  geometryOptions,
+}: {
+  strokes: readonly LocalStroke[]
+  geometryOptions: StrokeGeometryOptions
+}) {
+  return (
+    <>
+      {strokes.map((pendingStroke) => {
+        if (pendingStroke.colorMode === 'rainbow' && !pendingStroke.isEraser && pendingStroke.points.length >= 2) {
+          return (
+            <RainbowSegmentsPath
+              key={pendingStroke.id}
+              idPrefix={pendingStroke.id || 'pending'}
+              points={pendingStroke.points}
+              size={pendingStroke.size}
+              opacity={pendingStroke.opacity || 1}
+              cacheable
+            />
+          )
+        }
+        const pathData = getCachedStrokePath(pendingStroke.points, {
+          ...geometryOptions,
+          size: pendingStroke.size,
+          last: true,
+        })
+        if (!pathData) return null
+        return (
+          <Path
+            key={pendingStroke.id}
+            data={pathData}
+            fill={pendingStroke.isEraser ? '#000000' : pendingStroke.color}
+            opacity={pendingStroke.opacity || 1}
+            globalCompositeOperation={pendingStroke.isEraser ? 'destination-out' : 'source-over'}
+            listening={false}
+            perfectDrawEnabled={false}
+          />
+        )
+      })}
+    </>
+  )
+})
 
 /**
  * P2P remote live strokes. Subscribes to the live store itself so incoming
@@ -234,6 +240,7 @@ const RemoteStrokesLayer = memo(function RemoteStrokesLayer({
             fill={remoteStroke.color}
             opacity={0.8}
             listening={false}
+            perfectDrawEnabled={false}
           />
         )
       })}
@@ -257,14 +264,22 @@ const RemoteCursorsLayer = memo(function RemoteCursorsLayer({
   presence: ReadonlyArray<UserPresence>
 }) {
   const remoteCursors = useRemoteCursors(liveStore)
+  const presenceByPeerKey = useMemo(() => {
+    const map = new Map<string, UserPresence>()
+    for (const p of presence) {
+      map.set(p.userName, p)
+      if (p.userId) map.set(p.userId.toString(), p)
+    }
+    return map
+  }, [presence])
+
   return (
     <>
       {Array.from(remoteCursors.entries()).map(([peerId, cursor]) => {
         const x = cursor.x * width
         const y = cursor.y * height
 
-        // Get peer color from presence
-        const peer = presence.find(p => p.userName === peerId || p.userId?.toString() === peerId)
+        const peer = presenceByPeerKey.get(peerId)
         const peerColor = peer?.userColor || '#666666'
         const peerName = peer?.userName || peerId.substring(0, 8)
 
@@ -275,6 +290,7 @@ const RemoteCursorsLayer = memo(function RemoteCursorsLayer({
               fill={peerColor}
               stroke={cursor.drawing ? '#000000' : '#FFFFFF'}
               strokeWidth={cursor.drawing ? 2 : 1}
+              perfectDrawEnabled={false}
             />
             <Text
               text={peerName}
@@ -286,6 +302,7 @@ const RemoteCursorsLayer = memo(function RemoteCursorsLayer({
               x={-20}
               y={-25}
               align="center"
+              perfectDrawEnabled={false}
             />
           </Group>
         )
@@ -345,7 +362,7 @@ const KonvaCanvasComponent = (props: KonvaCanvasProps, ref: React.Ref<CanvasRef>
     smoothing = 0.5,
     thinning = 0.5,
     streamline = 0.5,
-    easing = (t: number) => t,
+    easing = IDENTITY_EASING,
     startTaper = 0,
     startCap = true,
     endTaper = 0,
@@ -357,6 +374,7 @@ const KonvaCanvasComponent = (props: KonvaCanvasProps, ref: React.Ref<CanvasRef>
   const imageLayerRef = useRef<Konva.Layer>(null)
   const aiImageLayerRef = useRef<Konva.Layer>(null)
   const drawingLayerRef = useRef<Konva.Layer>(null)
+  const cursorGroupRef = useRef<Konva.Group>(null)
   const transformerRef = useRef<Konva.Transformer>(null)
   // Node refs for attaching transformer
   const paintGroupRefs = useRef<Map<string, Konva.Group>>(new Map())
@@ -366,9 +384,12 @@ const KonvaCanvasComponent = (props: KonvaCanvasProps, ref: React.Ref<CanvasRef>
   const [isDrawing, setIsDrawing] = useState(false)
   const isDrawingRef = useRef(false)
   const [currentStroke, setCurrentStroke] = useState<Point[]>([])
+  const currentStrokeRef = useRef<Point[]>([])
+  const currentStrokeIdRef = useRef<string | null>(null)
   const [pendingStrokes, setPendingStrokes] = useState<Map<string, LocalStroke>>(new Map())
   const strokeEndedRef = useRef(false)
   const loadedImagesRef = useRef<Map<string, HTMLImageElement>>(new Map())
+  const loadingImageIdsRef = useRef<Set<string>>(new Set())
   const containerRef = useRef<HTMLDivElement>(null)
   const [dimensions, setDimensions] = useState({ width: 0, height: 0 })
   const [konvaImages, setKonvaImages] = useState<Map<string, HTMLImageElement>>(new Map())
@@ -400,10 +421,23 @@ const KonvaCanvasComponent = (props: KonvaCanvasProps, ref: React.Ref<CanvasRef>
       })
     }
   }, [])
-  // Cursor position for brush size indicator
-  const [cursorPosition, setCursorPosition] = useState<Point | null>(null)
-  // Track if mouse is over the canvas stage (via shared context)
-  const { isMouseOverCanvas, setIsMouseOverCanvas, isMouseOverToolbox, isAIModalOpen } = useClipboardContext()
+  // Imperatively position/show/hide the brush cursor Konva group so pointermove
+  // never triggers a React re-render of the canvas.
+  const updateCursorIndicator = useCallback((pt: Point | null) => {
+    const group = cursorGroupRef.current
+    if (!group) return
+    if (pt) {
+      group.position({ x: pt.x, y: pt.y })
+      if (!group.visible()) group.visible(true)
+    } else {
+      if (!group.visible()) return
+      group.visible(false)
+    }
+    group.getLayer()?.batchDraw()
+  }, [])
+
+  // Track if mouse is over the canvas stage (via ref-backed shared context)
+  const { isMouseOverCanvasRef, setIsMouseOverCanvas, isMouseOverToolboxRef, isAIModalOpenRef } = useClipboardContext()
   // Eraser masks for image layers - maps layer ID to array of eraser strokes
   const [imageMasks, setImageMasks] = useState<Map<string, LocalStroke[]>>(new Map())
   // Drag and drop state
@@ -444,46 +478,140 @@ const KonvaCanvasComponent = (props: KonvaCanvasProps, ref: React.Ref<CanvasRef>
   const createUploadIntent = useMutation(api.images.createUploadIntent)
   const commitImageUpload = useMutation(api.images.commitImageUpload)
 
-  // Track current stroke ID for P2P
-  const [currentStrokeId, setCurrentStrokeId] = useState<string | null>(null)
-  
-  // Track which layer is being dragged (not needed with Konva's built-in dragging)
+  // Stable geometry options object for memoized stroke renderers
+  const strokeGeometryOptions = useMemo<StrokeGeometryOptions>(
+    () => ({
+      smoothing,
+      thinning,
+      streamline,
+      easing,
+      startTaper,
+      startCap,
+      endTaper,
+      endCap,
+    }),
+    [smoothing, thinning, streamline, easing, startTaper, startCap, endTaper, endCap],
+  )
 
-  // Load images effect
+  // Precomputed layer & image lookup maps (O(1) access during render & pointer events)
+  const sortedLayers = useMemo(
+    () =>
+      [...layers].sort(
+        (a, b) =>
+          (a.order - b.order) ||
+          ((a.type === 'paint' ? 1 : 0) - (b.type === 'paint' ? 1 : 0)),
+      ),
+    [layers],
+  )
+
+  const layersById = useMemo(() => {
+    const map = new Map<string, LayerType>()
+    for (const l of layers) map.set(l.id, l)
+    return map
+  }, [layers])
+
+  const paintLayersById = useMemo(() => {
+    const map = new Map<string, any>()
+    if (paintLayersData) {
+      for (const pl of paintLayersData as any[]) {
+        map.set(pl._id, pl)
+      }
+    }
+    return map
+  }, [paintLayersData])
+
+  const uploadedImagesById = useMemo(() => {
+    const map = new Map<string, (typeof uploadedImages)[number]>()
+    for (const img of uploadedImages) map.set(img._id, img)
+    return map
+  }, [uploadedImages])
+
+  const aiImagesById = useMemo(() => {
+    const map = new Map<string, (typeof aiImages)[number]>()
+    for (const img of aiImages) map.set(img._id, img)
+    return map
+  }, [aiImages])
+
+  // Group persisted strokes by layerId in O(S) once per strokes change
+  // (Convex returns strokes ordered ascending by strokeOrder already).
+  const strokesByLayerId = useMemo(() => {
+    const map = new Map<string, Stroke[]>()
+    for (const stroke of strokes) {
+      const lid = stroke.layerId
+      if (!lid) continue
+      let list = map.get(lid)
+      if (!list) {
+        list = []
+        map.set(lid, list)
+      }
+      list.push(stroke)
+    }
+    for (const list of map.values()) {
+      let sorted = true
+      for (let i = 1; i < list.length; i++) {
+        if (list[i].strokeOrder < list[i - 1].strokeOrder) {
+          sorted = false
+          break
+        }
+      }
+      if (!sorted) {
+        list.sort((a, b) => a.strokeOrder - b.strokeOrder)
+      }
+    }
+    return map
+  }, [strokes])
+
+  const pendingStrokesByLayerId = useMemo(() => {
+    const map = new Map<string, LocalStroke[]>()
+    for (const ps of pendingStrokes.values()) {
+      const lid = ps.targetLayerId
+      if (!lid) continue
+      let list = map.get(lid)
+      if (!list) {
+        list = []
+        map.set(lid, list)
+      }
+      list.push(ps)
+    }
+    return map
+  }, [pendingStrokes])
+
+  // Load images effect (deduplicated via loadingImageIdsRef; does not re-run on konvaImages changes)
   useEffect(() => {
-    const loadImage = async (id: string, url: string) => {
-      if (konvaImages.has(id)) return
-      
+    const loadImage = (id: string, url: string) => {
+      if (loadedImagesRef.current.has(id) || loadingImageIdsRef.current.has(id)) return
+      loadingImageIdsRef.current.add(id)
+
       const img = new window.Image()
       img.crossOrigin = 'anonymous'
-      
-      return new Promise<void>((resolve) => {
-        img.onload = () => {
-          setKonvaImages(prev => new Map(prev).set(id, img))
-          resolve()
-        }
-        img.onerror = () => {
-          // console.error('Failed to load image:', id, url)
-          resolve()
-        }
-        img.src = url
-      })
+      img.onload = () => {
+        loadingImageIdsRef.current.delete(id)
+        loadedImagesRef.current.set(id, img)
+        setKonvaImages(prev => {
+          if (prev.get(id) === img) return prev
+          const next = new Map(prev)
+          next.set(id, img)
+          return next
+        })
+      }
+      img.onerror = () => {
+        loadingImageIdsRef.current.delete(id)
+      }
+      img.src = url
     }
 
-    // Load uploaded images
     uploadedImages.forEach(image => {
       if (image.url) {
         loadImage(image._id, image.url)
       }
     })
 
-    // Load AI images
     aiImages.forEach(image => {
       if (image.imageUrl) {
         loadImage(image._id, image.imageUrl)
       }
     })
-  }, [uploadedImages, aiImages, konvaImages])
+  }, [uploadedImages, aiImages])
 
   // Update dimensions when container resizes
   useEffect(() => {
@@ -578,23 +706,18 @@ const KonvaCanvasComponent = (props: KonvaCanvasProps, ref: React.Ref<CanvasRef>
   useEffect(() => {
     const cleanup = setInterval(() => {
       setPendingStrokes(prev => {
-        const newPending = new Map(prev)
-        const now = Date.now()
-        
         // Only clean up if we have a lot of pending strokes (more than 20)
-        // This prevents aggressive deletion of strokes that are still being processed
-        if (newPending.size > 20) {
-          // Remove the oldest pending stroke
-          const firstKey = newPending.keys().next().value
-          if (firstKey) {
-            newPending.delete(firstKey)
-            pendingStrokeIdsRef.current.delete(firstKey)
-          }
+        // Return prev unchanged when <= 20 to avoid triggering a re-render.
+        if (prev.size <= 20) return prev
+        const newPending = new Map(prev)
+        const firstKey = newPending.keys().next().value
+        if (firstKey) {
+          newPending.delete(firstKey)
+          pendingStrokeIdsRef.current.delete(firstKey)
         }
-        
         return newPending
       })
-    }, 30000) // Increased to 30 seconds and only when > 20 pending
+    }, 30000)
 
     return () => clearInterval(cleanup)
   }, [])
@@ -602,46 +725,49 @@ const KonvaCanvasComponent = (props: KonvaCanvasProps, ref: React.Ref<CanvasRef>
   // Clean up masks for deleted layers
   useEffect(() => {
     setImageMasks(prev => {
+      if (prev.size === 0) return prev
+      let changed = false
+      for (const [layerId] of prev) {
+        if (!layersById.has(layerId)) {
+          changed = true
+          break
+        }
+      }
+      if (!changed) return prev
       const newMasks = new Map(prev)
-      const layerIds = new Set(layers.map(l => l.id))
-      
-      // Remove masks for layers that no longer exist
       for (const [layerId] of newMasks) {
-        if (!layerIds.has(layerId)) {
+        if (!layersById.has(layerId)) {
           newMasks.delete(layerId)
         }
       }
-      
       return newMasks
     })
-  }, [layers])
+  }, [layersById])
 
-  // Generate stroke path data
+  // Generate stroke path data (cached for completed strokes via WeakMap)
   const getStrokePathData = useCallback((strokeData: LocalStroke) => {
-    if (strokeData.points.length === 0) return { pathData: '', strokePoints: [] }
-
-    const options = {
+    if (strokeData.points.length === 0) return { pathData: '' }
+    const pathData = getCachedStrokePath(strokeData.points, {
+      ...strokeGeometryOptions,
       size: strokeData.size,
-      smoothing,
-      thinning,
-      streamline,
-      easing,
-      start: {
-        taper: startTaper,
-        cap: startCap,
-      },
-      end: {
-        taper: endTaper,
-        cap: endCap,
-      },
       last: !strokeData.isLive,
-    }
-    const outlinePoints = getStroke(strokeData.points, options)
-    return {
-      pathData: getSvgPathFromStroke(outlinePoints),
-      strokePoints: outlinePoints
-    }
-  }, [smoothing, thinning, streamline, easing, startTaper, startCap, endTaper, endCap])
+    })
+    return { pathData }
+  }, [strokeGeometryOptions])
+
+  // Helper: map stage point to active paint layer local coordinates
+  const toActivePaintLayerLocal = useCallback((pt: Point): Point => {
+    if (!activeLayerId) return pt
+    const activeLayer = layersById.get(activeLayerId)
+    if (!activeLayer || activeLayer.type !== 'paint') return pt
+    const node = paintGroupRefs.current.get(activeLayerId)
+    const stage = stageRef.current
+    if (!node || !stage) return pt
+    const abs = node.getAbsoluteTransform().copy()
+    abs.invert()
+    const p = abs.point({ x: pt.x, y: pt.y })
+    return { x: p.x, y: p.y, pressure: pt.pressure }
+  }, [activeLayerId, layersById])
 
   // Get pointer position
   const getPointerPosition = useCallback((e: Konva.KonvaEventObject<PointerEvent>): Point => {
@@ -661,56 +787,48 @@ const KonvaCanvasComponent = (props: KonvaCanvasProps, ref: React.Ref<CanvasRef>
   // Handle pointer down
   const handlePointerDown = useCallback((e: Konva.KonvaEventObject<PointerEvent>) => {
     if (!effectiveCanEdit) return
-    // console.log('[KonvaCanvas] handlePointerDown:', {
-    //   selectedTool,
-    //   activeLayerId,
-    //   activePaintLayerId,
-    //   layers: layers.map(l => ({ id: l.id, type: l.type }))
-    // })
     
     // Don't start drawing if transform tool is selected
     if (selectedTool === 'transform') {
       return
     }
     
+    const activeLayer = activeLayerId ? layersById.get(activeLayerId) : undefined
+
     // Block painting/erasing if active layer is hidden
     if (selectedTool === 'brush' || selectedTool === 'eraser') {
-      const activeLayer = layers.find(l => l.id === activeLayerId)
       if (activeLayer && activeLayer.visible === false) {
-        // Do not start a stroke when target layer is hidden
         return
       }
     }
 
-    // Brush now allowed on all layer types; target layer is resolved on stroke end
-    
     // Check if erasing on a valid layer
     if (selectedTool === 'eraser') {
-      const activeLayer = layers.find(l => l.id === activeLayerId)
       if (!activeLayer || !['paint', 'image', 'ai-image'].includes(activeLayer.type)) {
-        console.log('[KonvaCanvas] Eraser blocked - invalid layer type:', activeLayer?.type)
         return
       }
     }
     
     const stagePoint = getPointerPosition(e)
     // If painting on a transformed paint layer, convert to layer-local coords for drawing only
-    const activeLayer = layers.find(l => l.id === activeLayerId)
     const point = ((selectedTool === 'brush' || selectedTool === 'eraser') && activeLayer?.type === 'paint')
       ? toActivePaintLayerLocal(stagePoint)
       : stagePoint
     
     // Normal brush/eraser behavior
+    isDrawingRef.current = true
     setIsDrawing(true)
     strokeEndedRef.current = false
 
-    setCurrentStroke([point])
+    const initialPoints = [point]
+    currentStrokeRef.current = initialPoints
+    setCurrentStroke(initialPoints)
     // Presence cursors render in stage coordinates, so don't send layer-local points
     updateUserPresence(stagePoint.x, stagePoint.y, true, selectedTool)
 
     // Initialize stroke ID for P2P
     const strokeId = crypto.randomUUID()
-    setCurrentStrokeId(strokeId)
+    currentStrokeIdRef.current = strokeId
 
     // Send first point via P2P if connected
     if (isP2PConnected && dimensions.width > 0) {
@@ -718,40 +836,39 @@ const KonvaCanvasComponent = (props: KonvaCanvasProps, ref: React.Ref<CanvasRef>
       const normalizedY = point.y / dimensions.height
       sendStrokePoint(strokeId, normalizedX, normalizedY, point.pressure || 0.5)
     }
-  }, [effectiveCanEdit, getPointerPosition, updateUserPresence, isP2PConnected, dimensions, sendStrokePoint, selectedTool, activeLayerId, layers])
+  }, [effectiveCanEdit, getPointerPosition, toActivePaintLayerLocal, updateUserPresence, isP2PConnected, dimensions, sendStrokePoint, selectedTool, activeLayerId, layersById])
 
   // Handle pointer move
   const handlePointerMove = useCallback((e: Konva.KonvaEventObject<PointerEvent>) => {
     if (!effectiveCanEdit) {
-      setCursorPosition(null)
+      updateCursorIndicator(null)
       const stage = e.target.getStage()
       const container = stage?.container()
       if (container) container.style.cursor = 'default'
       return
     }
     const stagePoint = getPointerPosition(e)
-    const activeLayer = layers.find(l => l.id === activeLayerId)
+    const activeLayer = activeLayerId ? layersById.get(activeLayerId) : undefined
     const activeLayerHidden = !!activeLayer && activeLayer.visible === false
     const point = ((selectedTool === 'brush' || selectedTool === 'eraser') && activeLayer?.type === 'paint')
       ? toActivePaintLayerLocal(stagePoint)
       : stagePoint
 
-    // Update cursor position for brush size indicator (use stage coords)
+    // Imperatively update brush cursor indicator without triggering React re-renders
     if (selectedTool === 'brush' || selectedTool === 'eraser') {
-      // Use untransformed stage coordinates so the indicator overlays the actual cursor
-      setCursorPosition(stagePoint)
+      updateCursorIndicator(stagePoint)
     } else {
-      setCursorPosition(null)
+      updateCursorIndicator(null)
     }
 
-    if (!isDrawing) {
+    if (!isDrawingRef.current) {
       // Still update presence even if not drawing, for cursor tracking
       if (isP2PConnected && dimensions.width > 0) {
-      const normalizedX = stagePoint.x / dimensions.width
-      const normalizedY = stagePoint.y / dimensions.height
-      sendCursorPosition(normalizedX, normalizedY, false)
-    }
-    updateUserPresence(stagePoint.x, stagePoint.y, false, 'brush')
+        const normalizedX = stagePoint.x / dimensions.width
+        const normalizedY = stagePoint.y / dimensions.height
+        sendCursorPosition(normalizedX, normalizedY, false)
+      }
+      updateUserPresence(stagePoint.x, stagePoint.y, false, 'brush')
       
       // Update cursor based on tool
       const stage = e.target.getStage()
@@ -759,13 +876,11 @@ const KonvaCanvasComponent = (props: KonvaCanvasProps, ref: React.Ref<CanvasRef>
         const container = stage.container()
         if (container) {
           if (selectedTool === 'transform') {
-            // Determine cursor by hovered transformer anchor or target
             const target: any = e.target
             const parent = target?.getParent?.()
             const isTransformerChild = parent?.getClassName?.() === 'Transformer'
             if (isTransformerChild) {
               const name = target?.name?.() || ''
-              // Rotation handle
               if (name === 'rotater') {
                 container.style.cursor = "url('/cursors/rotate.svg') 12 12, crosshair"
               } else if (name === 'top-left' || name === 'bottom-right') {
@@ -782,15 +897,13 @@ const KonvaCanvasComponent = (props: KonvaCanvasProps, ref: React.Ref<CanvasRef>
             } else {
               const className = target?.getClassName?.()
               if (className === 'Image' || className === 'Group') {
-                // Over the node itself => move
                 container.style.cursor = "url('/cursors/move.svg') 12 12, move"
               } else {
-                // Empty canvas area
                 container.style.cursor = 'default'
               }
             }
           } else if (selectedTool === 'eraser' || selectedTool === 'brush') {
-            container.style.cursor = 'none' // Hide default cursor, we'll show our custom one
+            container.style.cursor = 'none'
           } else {
             container.style.cursor = 'crosshair'
           }
@@ -801,17 +914,18 @@ const KonvaCanvasComponent = (props: KonvaCanvasProps, ref: React.Ref<CanvasRef>
 
     // Handle drawing (only if brush or eraser tool is selected)
     if (selectedTool !== 'brush' && selectedTool !== 'eraser') return
-    // Block drawing if active layer is hidden
     if (activeLayerHidden) return
     
-    const newPoints = [...currentStroke, point]
+    const newPoints = [...currentStrokeRef.current, point]
+    currentStrokeRef.current = newPoints
     setCurrentStroke(newPoints)
 
     // Send points via P2P if connected
-    if (isP2PConnected && currentStrokeId && dimensions.width > 0) {
+    const strokeId = currentStrokeIdRef.current
+    if (isP2PConnected && strokeId && dimensions.width > 0) {
       const normalizedX = stagePoint.x / dimensions.width
       const normalizedY = stagePoint.y / dimensions.height
-      sendStrokePoint(currentStrokeId, normalizedX, normalizedY, point.pressure || 0.5)
+      sendStrokePoint(strokeId, normalizedX, normalizedY, point.pressure || 0.5)
     }
 
     // Update presence
@@ -820,214 +934,143 @@ const KonvaCanvasComponent = (props: KonvaCanvasProps, ref: React.Ref<CanvasRef>
       const normalizedY = stagePoint.y / dimensions.height
       sendCursorPosition(normalizedX, normalizedY, true)
     }
-    updateUserPresence(stagePoint.x, stagePoint.y, isDrawing, selectedTool)
-  }, [effectiveCanEdit, isDrawing, currentStroke, getPointerPosition, updateUserPresence, isP2PConnected, currentStrokeId, dimensions, sendStrokePoint, sendCursorPosition, selectedTool])
+    updateUserPresence(stagePoint.x, stagePoint.y, true, selectedTool)
+  }, [effectiveCanEdit, getPointerPosition, toActivePaintLayerLocal, updateCursorIndicator, updateUserPresence, isP2PConnected, dimensions, sendStrokePoint, sendCursorPosition, selectedTool, activeLayerId, layersById])
+
+  // Commit the in-progress stroke points to Convex and register an optimistic pending copy
+  const commitStrokePoints = useCallback((finalStrokePoints: Point[]) => {
+    if (finalStrokePoints.length === 0) return
+
+    const activeLayer = activeLayerId ? layersById.get(activeLayerId) : undefined
+    const isErasingOnImageLayer =
+      selectedTool === 'eraser' &&
+      activeLayer &&
+      activeLayer.type !== 'stroke' &&
+      activeLayer.type !== 'paint'
+
+    if (isErasingOnImageLayer) {
+      const tempId = crypto.randomUUID()
+      const newPendingStroke: LocalStroke = {
+        points: finalStrokePoints,
+        color: '#000000',
+        size,
+        opacity: 1,
+        id: tempId,
+        isPending: true,
+        isEraser: true,
+        colorMode: 'solid',
+        targetLayerId: activeLayerId,
+      }
+      setPendingStrokes(prev => new Map(prev).set(tempId, newPendingStroke))
+      pendingStrokeIdsRef.current.set(tempId, null)
+      const layerIdToUse = activeLayerId || null
+      addStrokeToSession(finalStrokePoints, '#000000', size, 1, true, layerIdToUse, 'solid').then(strokeId => {
+        resolvePendingStroke(tempId, strokeId)
+      }).catch(err => {
+        console.error('[KonvaCanvas] Error saving eraser stroke on image layer:', err)
+      })
+      return
+    }
+
+    // Resolve target layer before adding pending stroke (single state update)
+    let layerIdToUse: string | null = null
+    if (activeLayer) {
+      if (selectedTool === 'brush' && (activeLayer.type === 'image' || activeLayer.type === 'ai-image')) {
+        layerIdToUse = activeLayerId || null
+      } else if (selectedTool === 'eraser' && (activeLayer.type === 'paint' || activeLayer.type === 'stroke')) {
+        layerIdToUse = activeLayerId || null
+      } else if (activeLayer.type === 'paint' || activeLayer.type === 'stroke') {
+        layerIdToUse = (activePaintLayerId || activeLayerId) || null
+      }
+    }
+    if (!layerIdToUse) {
+      const firstPaintLayer = layers.find(l => l.type === 'paint')
+      if (firstPaintLayer) {
+        layerIdToUse = firstPaintLayer.id
+      } else if (paintLayersData && (paintLayersData as any[]).length > 0) {
+        const firstFromData = (paintLayersData as any[])[0]?._id
+        if (firstFromData) layerIdToUse = firstFromData
+      }
+    }
+
+    const tempId = crypto.randomUUID()
+    const isEraser = selectedTool === 'eraser'
+    const effectiveColorMode = isEraser ? 'solid' : colorMode
+    const newPendingStroke: LocalStroke = {
+      points: finalStrokePoints,
+      color,
+      size,
+      opacity,
+      id: tempId,
+      isPending: true,
+      isEraser,
+      colorMode: effectiveColorMode,
+      targetLayerId: layerIdToUse || undefined,
+    }
+    setPendingStrokes(prev => new Map(prev).set(tempId, newPendingStroke))
+    pendingStrokeIdsRef.current.set(tempId, null)
+
+    addStrokeToSession(finalStrokePoints, color, size, opacity, isEraser, layerIdToUse, effectiveColorMode).then(strokeId => {
+      resolvePendingStroke(tempId, strokeId)
+    }).catch(err => {
+      console.error('[KonvaCanvas] Error saving stroke:', err)
+    })
+  }, [activeLayerId, activePaintLayerId, addStrokeToSession, color, colorMode, layers, layersById, opacity, paintLayersData, resolvePendingStroke, selectedTool, size])
 
   // Handle pointer up
   const handlePointerUp = useCallback((e: Konva.KonvaEventObject<PointerEvent>) => {
-    if (!isDrawing || strokeEndedRef.current || (selectedTool !== 'brush' && selectedTool !== 'eraser')) return
+    if (!isDrawingRef.current || strokeEndedRef.current || (selectedTool !== 'brush' && selectedTool !== 'eraser')) return
     strokeEndedRef.current = true
-
+    isDrawingRef.current = false
     setIsDrawing(false)
 
     const stagePoint = getPointerPosition(e)
-    const activeLayer = layers.find(l => l.id === activeLayerId)
-    // If active layer is hidden, block stroke commit
+    const activeLayer = activeLayerId ? layersById.get(activeLayerId) : undefined
     if (activeLayer && activeLayer.visible === false) {
+      currentStrokeRef.current = []
+      currentStrokeIdRef.current = null
       setCurrentStroke([])
-      setCurrentStrokeId(null)
       onStrokeEnd?.()
       return
     }
     const drawPoint = ((selectedTool === 'brush' || selectedTool === 'eraser') && activeLayer?.type === 'paint')
       ? toActivePaintLayerLocal(stagePoint)
       : stagePoint
-    const finalStrokePoints = [...currentStroke, drawPoint]
+    const finalStrokePoints = [...currentStrokeRef.current, drawPoint]
 
-    if (finalStrokePoints.length > 0) {
-      // Check if we're erasing on an image layer (not a paint layer)
-      const activeLayer = layers.find(l => l.id === activeLayerId)
-      const isErasingOnImageLayer = selectedTool === 'eraser' && activeLayer && activeLayer.type !== 'stroke' && activeLayer.type !== 'paint'
-      
-      if (isErasingOnImageLayer) {
-        const tempId = crypto.randomUUID()
-        const newPendingStroke: LocalStroke = {
-          points: finalStrokePoints,
-          color: '#000000',
-          size,
-          opacity: 1,
-          id: tempId,
-          isPending: true,
-          isEraser: true,
-          colorMode: 'solid',
-          targetLayerId: activeLayerId,
-        }
-        setPendingStrokes(prev => new Map(prev).set(tempId, newPendingStroke))
-        pendingStrokeIdsRef.current.set(tempId, null)
-        const layerIdToUse = activeLayerId || null
-        addStrokeToSession(finalStrokePoints, '#000000', size, 1, true, layerIdToUse, 'solid').then(strokeId => {
-          resolvePendingStroke(tempId, strokeId)
-        }).catch(err => {
-          console.error('[KonvaCanvas] Error saving eraser stroke on image layer:', err)
-        })
-      } else {
-        // Normal paint layer behavior
-        const tempId = crypto.randomUUID()
-        const newPendingStroke: LocalStroke = {
-          points: finalStrokePoints,
-          color,
-          size,
-          opacity,
-          id: tempId,
-          isPending: true,
-          isEraser: selectedTool === 'eraser',
-          colorMode: selectedTool === 'eraser' ? 'solid' : colorMode,
-        }
-        setPendingStrokes(prev => new Map(prev).set(tempId, newPendingStroke))
-        
-        // Track the pending stroke and update when we get the backend ID
-        pendingStrokeIdsRef.current.set(tempId, null)
-        // Use activeLayerId when erasing on a paint layer, otherwise use activePaintLayerId for brush
-        // If activePaintLayerId is null and we're using brush, fall back to activeLayerId if it's a paint layer
-        let layerIdToUse: string | null = null
-        if (activeLayer) {
-          if (selectedTool === 'brush' && (activeLayer.type === 'image' || activeLayer.type === 'ai-image')) {
-            layerIdToUse = activeLayerId || null
-          } else if (selectedTool === 'eraser' && activeLayer.type === 'paint') {
-            layerIdToUse = activeLayerId || null
-          } else if (activeLayer.type === 'paint') {
-            layerIdToUse = (activePaintLayerId || activeLayerId) || null
-          }
-        }
-        // Fallbacks for paint layer when nothing selected/resolved
-        if (!layerIdToUse) {
-          const firstPaintLayer = layers.find(l => l.type === 'paint')
-          if (firstPaintLayer) {
-            layerIdToUse = firstPaintLayer.id
-          } else if (paintLayersData && (paintLayersData as any[]).length > 0) {
-            const firstFromData = (paintLayersData as any[])[0]?._id
-            if (firstFromData) layerIdToUse = firstFromData
-          }
-        }
+    commitStrokePoints(finalStrokePoints)
 
-        // Set target layer for pending preview
-        setPendingStrokes(prev => {
-          const map = new Map(prev)
-          const ps = map.get(tempId)
-          if (ps) ps.targetLayerId = layerIdToUse || undefined
-          return map
-        })
-        
-        console.log('[KonvaCanvas] Saving stroke with layerId:', layerIdToUse, 'isEraser:', selectedTool === 'eraser', 'activeLayerId:', activeLayerId, 'activePaintLayerId:', activePaintLayerId, 'activeLayer:', activeLayer)
-        addStrokeToSession(finalStrokePoints, color, size, opacity, selectedTool === 'eraser', layerIdToUse, selectedTool === 'eraser' ? 'solid' : colorMode).then(strokeId => {
-          console.log('[KonvaCanvas] Stroke saved with ID:', strokeId)
-          resolvePendingStroke(tempId, strokeId)
-        }).catch(err => {
-          console.error('[KonvaCanvas] Error saving stroke:', err)
-        })
-      }
-    }
-
+    currentStrokeRef.current = []
+    currentStrokeIdRef.current = null
     setCurrentStroke([])
-    setCurrentStrokeId(null)
     onStrokeEnd?.()
-  }, [isDrawing, currentStroke, getPointerPosition, color, size, opacity, addStrokeToSession, resolvePendingStroke, onStrokeEnd, selectedTool, activeLayerId, activePaintLayerId, layers])
+  }, [getPointerPosition, toActivePaintLayerLocal, commitStrokePoints, onStrokeEnd, selectedTool, activeLayerId, layersById])
 
   // Fallback global listener to ensure drawing stops if pointer capture fails
+  // Uses currentStrokeRef so it is attached once per stroke instead of re-binding on every pixel.
   useEffect(() => {
     if (!isDrawing) return
 
     const handleGlobalPointerUp = () => {
       if (strokeEndedRef.current) return
       strokeEndedRef.current = true
-
+      isDrawingRef.current = false
       setIsDrawing(false)
-      
-      if (currentStroke.length > 0) {
-        // Check if we're erasing on an image layer (not a paint layer)
-        const activeLayer = layers.find(l => l.id === activeLayerId)
-        const isErasingOnImageLayer = selectedTool === 'eraser' && activeLayer && activeLayer.type !== 'stroke' && activeLayer.type !== 'paint'
-        
-        if (isErasingOnImageLayer) {
-          const tempId = crypto.randomUUID()
-          const newPendingStroke: LocalStroke = {
-            points: currentStroke,
-            color: '#000000',
-            size,
-            opacity: 1,
-            id: tempId,
-            isPending: true,
-            isEraser: true,
-            colorMode: 'solid',
-            targetLayerId: activeLayerId,
-          }
-          setPendingStrokes(prev => new Map(prev).set(tempId, newPendingStroke))
-          pendingStrokeIdsRef.current.set(tempId, null)
-          const layerIdToUse = activeLayerId || null
-          addStrokeToSession(currentStroke, '#000000', size, 1, true, layerIdToUse, 'solid').then(strokeId => {
-            resolvePendingStroke(tempId, strokeId)
-          })
-        } else {
-          // Normal paint layer behavior
-          const tempId = crypto.randomUUID()
-          const newPendingStroke: LocalStroke = {
-            points: currentStroke,
-            color,
-            size,
-            opacity,
-            id: tempId,
-            isPending: true,
-            isEraser: selectedTool === 'eraser',
-            colorMode: selectedTool === 'eraser' ? 'solid' : colorMode,
-          }
-          setPendingStrokes(prev => new Map(prev).set(tempId, newPendingStroke))
-          
-          // Track the pending stroke and update when we get the backend ID
-          pendingStrokeIdsRef.current.set(tempId, null)
-          // Use activeLayerId when erasing on a paint layer, otherwise use activePaintLayerId for brush
-          // If activePaintLayerId is null and we're using brush, fall back to activeLayerId if it's a paint layer
-          let layerIdToUse: string | null = null
-          if (activeLayer) {
-            if (selectedTool === 'brush' && (activeLayer.type === 'image' || activeLayer.type === 'ai-image')) {
-              layerIdToUse = activeLayerId || null
-            } else if (selectedTool === 'eraser' && (activeLayer.type === 'paint' || activeLayer.type === 'stroke')) {
-              layerIdToUse = activeLayerId || null
-            } else if (activeLayer.type === 'paint' || activeLayer.type === 'stroke') {
-              layerIdToUse = (activePaintLayerId || activeLayerId) || null
-            }
-          }
-          // Ensure we have a target layer id; fallback to first known paint layer
-          if (!layerIdToUse) {
-            const firstPaintLayer = layers.find(l => l.type === 'paint')
-            if (firstPaintLayer) {
-              layerIdToUse = firstPaintLayer.id
-            } else if (paintLayersData && (paintLayersData as any[]).length > 0) {
-              const firstFromData = (paintLayersData as any[])[0]?._id
-              if (firstFromData) layerIdToUse = firstFromData
-            }
-          }
-          // Set target layer for pending preview
-          setPendingStrokes(prev => {
-            const map = new Map(prev)
-            const ps = map.get(tempId)
-            if (ps) ps.targetLayerId = layerIdToUse || undefined
-            return map
-          })
 
-          addStrokeToSession(currentStroke, color, size, opacity, selectedTool === 'eraser', layerIdToUse, selectedTool === 'eraser' ? 'solid' : colorMode).then(strokeId => {
-            resolvePendingStroke(tempId, strokeId)
-          })
-        }
+      const points = currentStrokeRef.current
+      if (points.length > 0) {
+        commitStrokePoints(points)
       }
 
+      currentStrokeRef.current = []
+      currentStrokeIdRef.current = null
       setCurrentStroke([])
-      setCurrentStrokeId(null)
       onStrokeEnd?.()
     }
 
     document.addEventListener('pointerup', handleGlobalPointerUp)
     return () => document.removeEventListener('pointerup', handleGlobalPointerUp)
-  }, [isDrawing, currentStroke, color, size, opacity, addStrokeToSession, resolvePendingStroke, onStrokeEnd, selectedTool, activeLayerId, activePaintLayerId, layers])
+  }, [isDrawing, commitStrokePoints, onStrokeEnd])
 
   // Handle pointer leave - hide cursor  
   const handlePointerLeave = useCallback(() => {
@@ -1040,7 +1083,7 @@ const KonvaCanvasComponent = (props: KonvaCanvasProps, ref: React.Ref<CanvasRef>
       // Check if mouse is leaving the document/window
       if (e.clientY <= 0 || e.clientX <= 0 || 
           e.clientX >= window.innerWidth || e.clientY >= window.innerHeight) {
-        setCursorPosition(null)
+        updateCursorIndicator(null)
         setIsMouseOverCanvas(false)
       }
     }
@@ -1052,7 +1095,7 @@ const KonvaCanvasComponent = (props: KonvaCanvasProps, ref: React.Ref<CanvasRef>
       document.removeEventListener('mouseleave', handleDocumentMouseLeave)
       document.removeEventListener('mouseout', handleDocumentMouseLeave)
     }
-  }, [])
+  }, [updateCursorIndicator, setIsMouseOverCanvas])
 
   // Drag and drop handlers
   const handleDragOver = useCallback((e: React.DragEvent) => {
@@ -1135,12 +1178,10 @@ const KonvaCanvasComponent = (props: KonvaCanvasProps, ref: React.Ref<CanvasRef>
       if (!sessionId || !effectiveCanEdit || isUploading) return;
 
       // Block if AI modal is open
-      try {
-        if (isAIModalOpen) return;
-      } catch {}
+      if (isAIModalOpenRef.current) return;
 
       // Allow paste if mouse is over canvas or toolbox
-      if (!isMouseOverCanvas && !isMouseOverToolbox) return;
+      if (!isMouseOverCanvasRef.current && !isMouseOverToolboxRef.current) return;
 
       const active = document.activeElement as HTMLElement | null;
       if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.isContentEditable)) {
@@ -1207,9 +1248,9 @@ const KonvaCanvasComponent = (props: KonvaCanvasProps, ref: React.Ref<CanvasRef>
     sessionId,
     effectiveCanEdit,
     isUploading,
-    isMouseOverCanvas,
-    isMouseOverToolbox,
-    isAIModalOpen,
+    isMouseOverCanvasRef,
+    isMouseOverToolboxRef,
+    isAIModalOpenRef,
     guestKey,
     editKey,
     dimensions.width,
@@ -1230,10 +1271,14 @@ const KonvaCanvasComponent = (props: KonvaCanvasProps, ref: React.Ref<CanvasRef>
       
       setPendingStrokes(new Map())
       pendingStrokeIdsRef.current.clear()
+      currentStrokeRef.current = []
+      currentStrokeIdRef.current = null
+      isDrawingRef.current = false
       setCurrentStroke([])
       setIsDrawing(false)
       strokeEndedRef.current = false
       loadedImagesRef.current.clear()
+      loadingImageIdsRef.current.clear()
       setImageMasks(new Map())
     },
     undo: () => {
@@ -1313,11 +1358,6 @@ const KonvaCanvasComponent = (props: KonvaCanvasProps, ref: React.Ref<CanvasRef>
     },
   }), [dimensions, images, layers])
 
-  // Find layer info
-  const getLayerInfo = (layerId: string) => {
-    return layers.find(l => l.id === layerId) || null
-  }
-
   // Attach transformer to active layer node when in transform mode (editors only)
   useEffect(() => {
     const transformer = transformerRef.current
@@ -1330,7 +1370,7 @@ const KonvaCanvasComponent = (props: KonvaCanvasProps, ref: React.Ref<CanvasRef>
     }
 
     // Determine node by layer type
-    const activeLayer = layers.find(l => l.id === activeLayerId)
+    const activeLayer = layersById.get(activeLayerId)
     let node: Konva.Node | undefined
     if (activeLayer?.type === 'paint') {
       node = paintGroupRefs.current.get(activeLayerId)
@@ -1346,21 +1386,7 @@ const KonvaCanvasComponent = (props: KonvaCanvasProps, ref: React.Ref<CanvasRef>
       transformer.nodes([])
       stage.batchDraw()
     }
-  }, [effectiveCanEdit, selectedTool, activeLayerId, layers, images])
-
-  // Helper: map stage point to active paint layer local coordinates
-  const toActivePaintLayerLocal = useCallback((pt: Point): Point => {
-    if (!activeLayerId) return pt
-    const activeLayer = layers.find(l => l.id === activeLayerId)
-    if (!activeLayer || activeLayer.type !== 'paint') return pt
-    const node = paintGroupRefs.current.get(activeLayerId)
-    const stage = stageRef.current
-    if (!node || !stage) return pt
-    const abs = node.getAbsoluteTransform().copy()
-    abs.invert()
-    const p = abs.point({ x: pt.x, y: pt.y })
-    return { x: p.x, y: p.y, pressure: pt.pressure }
-  }, [activeLayerId, layers])
+  }, [effectiveCanEdit, selectedTool, activeLayerId, layersById, images])
 
   // Enforce correct layer ordering when layers change
   useEffect(() => {
@@ -1368,19 +1394,6 @@ const KonvaCanvasComponent = (props: KonvaCanvasProps, ref: React.Ref<CanvasRef>
     const timer = setTimeout(() => {
       const stage = stageRef.current
       if (!stage) return
-      
-      // Log current layer state
-      // console.log('[KonvaCanvas] Checking layer order after change:', {
-      //   layerCount: layers.length,
-      //   layers: layers.map(l => ({ 
-      //     id: l.id, 
-      //     type: l.type, 
-      //     order: l.order,
-      //     name: l.name 
-      //   })).sort((a, b) => a.order - b.order)
-      // })
-      
-      // Force a redraw
       stage.batchDraw()
     }, 100)
     
@@ -1396,7 +1409,7 @@ const KonvaCanvasComponent = (props: KonvaCanvasProps, ref: React.Ref<CanvasRef>
       onMouseEnter={() => setIsMouseOverCanvas(true)}
       onMouseLeave={() => {
         setIsMouseOverCanvas(false)
-        setCursorPosition(null)
+        updateCursorIndicator(null)
       }}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
@@ -1427,9 +1440,7 @@ const KonvaCanvasComponent = (props: KonvaCanvasProps, ref: React.Ref<CanvasRef>
       {process.env.NODE_ENV === 'development' && shouldShowAdminFeatures() && (
         <div className="absolute top-2 right-2 bg-black/80 text-white text-xs p-2 z-50 rounded">
           <div className="font-bold mb-1">Layer Render Order:</div>
-          {[...layers]
-            .sort((a, b) => a.order - b.order)
-            .map((layer, idx) => (
+          {sortedLayers.map((layer, idx) => (
               <div key={layer.id} className="flex items-center gap-2">
                 <span className="text-gray-400">{idx}:</span>
                 <span className={layer.type === 'paint' ? 'text-blue-400' : layer.type === 'ai-image' ? 'text-purple-400' : 'text-green-400'}>
@@ -1451,69 +1462,27 @@ const KonvaCanvasComponent = (props: KonvaCanvasProps, ref: React.Ref<CanvasRef>
         style={{ touchAction: 'none' }}
       >
         {/* Content layers render first; transformer should be above them */}
-        {/* Render layers in order */}
-        {[...layers]
-          // On equal order (legacy data), render paint layers above images to
-          // match the layers panel, which lists paint layers on top for ties
-          .sort((a, b) => (a.order - b.order) || ((a.type === 'paint' ? 1 : 0) - (b.type === 'paint' ? 1 : 0)))
-          .map((layer, renderIndex) => {
+        {sortedLayers.map((layer) => {
             if (!layer.visible) return null
-            
-            // Debug logging for layer order issues
-            // console.log(`[KonvaCanvas] Rendering layer ${renderIndex}:`, {
-            //   id: layer.id,
-            //   type: layer.type,
-            //   name: layer.name,
-            //   order: layer.order,
-            //   visible: layer.visible,
-            //   opacity: layer.opacity,
-            //   isPaintLayer: layer.type === 'paint',
-            //   isAILayer: layer.type === 'ai-image'
-            // })
 
             // Paint layer
             if (layer.type === 'paint') {
-              // Read transform for this paint layer (defaults center + identity)
-              const paintLayer = paintLayersData?.find((pl: any) => pl._id === layer.id)
+              const paintLayer = paintLayersById.get(layer.id)
               const plX = paintLayer?.x ?? dimensions.width / 2
               const plY = paintLayer?.y ?? dimensions.height / 2
-              const plScaleX = (paintLayer as any)?.scaleX ?? paintLayer?.scale ?? 1
-              const plScaleY = (paintLayer as any)?.scaleY ?? paintLayer?.scale ?? 1
+              const plScaleX = paintLayer?.scaleX ?? paintLayer?.scale ?? 1
+              const plScaleY = paintLayer?.scaleY ?? paintLayer?.scale ?? 1
               const plRotation = paintLayer?.rotation ?? 0
-              // Filter strokes for this specific paint layer
-              const layerStrokes = strokes.filter(stroke => stroke.layerId === layer.id)
-              // console.log('[KonvaCanvas] Paint layer strokes:', {
-              //   layerId: layer.id,
-              //   totalStrokes: strokes.length,
-              //   layerStrokes: layerStrokes.length,
-              //   eraserStrokes: layerStrokes.filter(s => s.isEraser).length,
-              //   paintStrokes: layerStrokes.filter(s => !s.isEraser).length
-              // })
-              
-              // console.log('[KonvaCanvas] Rendering paint layer:', {
-              //   layerId: layer.id,
-              //   layerType: layer.type,
-              //   allStrokesCount: strokes.length,
-              //   layerStrokesCount: layerStrokes.length,
-              //   firstStrokeLayerId: strokes[0]?.layerId,
-              //   strokesWithoutLayerId: strokes.filter(s => !s.layerId).length,
-              //   strokesWithLayerId: strokes.filter(s => s.layerId).length,
-              //   activeLayerId,
-              //   isDrawing,
-              //   currentStrokeLength: currentStroke.length,
-              //   willRenderCurrentStroke: isDrawing && currentStroke.length > 0 && layer.id === activeLayerId,
-              //   eraserStrokes: layerStrokes.filter(s => s.isEraser).length
-              // })
-                
-              // Debug: Log when rendering paint layer
-              // console.log('[KonvaCanvas] Rendering paint layer with strokes:', {
-              //   layerId: layer.id,
-              //   strokeCount: layerStrokes.length,
-              //   opacity: layer.opacity,
-              //   renderIndex,
-              //   totalLayersCount: layers.length
-              // })
-              
+              const layerStrokes = strokesByLayerId.get(layer.id)
+              const layerPendingStrokes = pendingStrokesByLayerId.get(layer.id)
+              const isCurrentStrokeOnThisPaintLayer =
+                isDrawing &&
+                currentStroke.length > 0 &&
+                ((selectedTool === 'eraser' && layer.id === activeLayerId) ||
+                  (selectedTool === 'brush' &&
+                    (layer.id === activePaintLayerId ||
+                      (!activePaintLayerId && layer.id === activeLayerId))))
+
               return (
                 <Layer 
                   key={layer.id} 
@@ -1556,7 +1525,6 @@ const KonvaCanvasComponent = (props: KonvaCanvasProps, ref: React.Ref<CanvasRef>
                         x: node.x(),
                         y: node.y(),
                       })
-                      // Do not reset node scale here; let controlled props re-render with persisted values
                     }}
                     onTransformStart={() => {
                       const tr = transformerRef.current
@@ -1566,189 +1534,46 @@ const KonvaCanvasComponent = (props: KonvaCanvasProps, ref: React.Ref<CanvasRef>
                     }}
                   >
                   {/* Render confirmed strokes */}
-                  {layerStrokes
-                    .sort((a, b) => a.strokeOrder - b.strokeOrder)
-                    .map((stroke) => {
-                      const { pathData, strokePoints } = getStrokePathData({
-                        points: stroke.points,
-                        color: stroke.brushColor,
-                        size: stroke.brushSize,
-                        opacity: stroke.opacity,
-                        isPending: false,
-                        colorMode: stroke.colorMode,
-                      })
-                      
-                      if (!pathData) return null
-                      
-                      // console.log('[KonvaCanvas] Rendering stroke:', {
-                      //   strokeId: stroke._id,
-                      //   isEraser: stroke.isEraser,
-                      //   layerId: stroke.layerId,
-                      //   strokeOrder: stroke.strokeOrder
-                      // })
-                      
-                      return <StrokePath key={stroke._id} stroke={stroke} pathData={pathData} />
-                    })}
+                  {layerStrokes && layerStrokes.length > 0 && (
+                    <PersistedStrokes strokes={layerStrokes} geometryOptions={strokeGeometryOptions} />
+                  )}
                   
                   {/* Render pending strokes (only those targeting this paint layer) */}
-                  {Array.from(pendingStrokes.values()).filter(ps => ps.targetLayerId === layer.id).map((pendingStroke) => {
-                    if (pendingStroke.colorMode === 'rainbow' && !pendingStroke.isEraser && pendingStroke.points.length >= 2) {
-                      // Render rainbow pending stroke
-                      const segments: React.ReactElement[] = []
-                      const SEGMENT_LENGTH = 15
-                      const SEGMENT_OVERLAP = 5
-                      
-                      let totalDistanceTraveled = 0
-                      let currentSegmentDistance = 0
-                      let segmentStartIdx = 0
-                      
-                      for (let i = 1; i < pendingStroke.points.length; i++) {
-                        const dx = pendingStroke.points[i].x - pendingStroke.points[i - 1].x
-                        const dy = pendingStroke.points[i].y - pendingStroke.points[i - 1].y
-                        const distance = Math.sqrt(dx * dx + dy * dy)
-                        currentSegmentDistance += distance
-                        totalDistanceTraveled += distance
-                        
-                        if (currentSegmentDistance >= SEGMENT_LENGTH - SEGMENT_OVERLAP || i === pendingStroke.points.length - 1) {
-                          const segmentPoints = pendingStroke.points.slice(segmentStartIdx, i + 1)
-                          
-                          if (segmentPoints.length >= 2) {
-                            const segmentMidDistance = totalDistanceTraveled - (currentSegmentDistance / 2)
-                            const colorProgress = (segmentMidDistance / 200) % 1
-                            const rainbowColor = getRainbowColor(colorProgress)
-                            
-                            const options = {
-                              size: pendingStroke.size,
-                              smoothing: 0.35,
-                              thinning: 0.2,
-                              streamline: 0.4,
-                              easing: (t: number) => t,
-                              start: { taper: 0, cap: true },
-                              end: { taper: 0, cap: true },
-                              last: i === pendingStroke.points.length - 1,
-                            }
-                            
-                            const outlinePoints = getStroke(segmentPoints, options)
-                            const pathData = getSvgPathFromStroke(outlinePoints)
-                            
-                            segments.push(
-                              <Path
-                                key={`${pendingStroke.id}-${segmentStartIdx}`}
-                                data={pathData}
-                                fill={rainbowColor}
-                                opacity={pendingStroke.opacity || 1}
-                              />
-                            )
-                          }
-                          
-                          segmentStartIdx = Math.max(0, i - 2)
-                          currentSegmentDistance = SEGMENT_OVERLAP
-                        }
-                      }
-                      return <React.Fragment key={pendingStroke.id}>{segments}</React.Fragment>
-                    } else {
-                      // Normal pending stroke
-                      const { pathData } = getStrokePathData(pendingStroke)
-                      if (!pathData) return null
-                      
-                      return (
-                        <Path
-                          key={pendingStroke.id}
-                          data={pathData}
-                          fill={pendingStroke.isEraser ? '#000000' : pendingStroke.color}
-                          opacity={pendingStroke.opacity || 1}
-                          globalCompositeOperation={pendingStroke.isEraser ? 'destination-out' : 'source-over'}
-                        />
-                      )
-                    }
-                  })}
+                  {layerPendingStrokes && layerPendingStrokes.length > 0 && (
+                    <PendingLayerStrokes strokes={layerPendingStrokes} geometryOptions={strokeGeometryOptions} />
+                  )}
                   
                   {/* Render current stroke being drawn (including eraser) */}
-                  {isDrawing && currentStroke.length > 0 && 
-                    ((selectedTool === 'eraser' && layer.id === activeLayerId) || 
-                     (selectedTool === 'brush' && (layer.id === activePaintLayerId || (!activePaintLayerId && layer.id === activeLayerId)))) && (() => {
-                      const strokeResult = getStrokePathData({
-                        points: currentStroke,
-                        color,
-                        size,
-                        opacity,
-                        isLive: true,
-                        isEraser: selectedTool === 'eraser',
-                        colorMode: selectedTool === 'eraser' ? 'solid' : colorMode,
-                      })
-                      
-                      // For rainbow strokes during live drawing
-                      if (colorMode === 'rainbow' && selectedTool === 'brush' && currentStroke.length >= 2) {
-                        const segments: React.ReactElement[] = []
-                        const SEGMENT_LENGTH = 15
-                        const SEGMENT_OVERLAP = 5
-                        
-                        // Track total distance for proper color progression
-                        let totalDistanceTraveled = 0
-                        let currentSegmentDistance = 0
-                        let segmentStartIdx = 0
-                        
-                        for (let i = 1; i < currentStroke.length; i++) {
-                          const dx = currentStroke[i].x - currentStroke[i - 1].x
-                          const dy = currentStroke[i].y - currentStroke[i - 1].y
-                          const distance = Math.sqrt(dx * dx + dy * dy)
-                          currentSegmentDistance += distance
-                          totalDistanceTraveled += distance
-                          
-                          if (currentSegmentDistance >= SEGMENT_LENGTH - SEGMENT_OVERLAP || i === currentStroke.length - 1) {
-                            const segmentPoints = currentStroke.slice(segmentStartIdx, i + 1)
-                            
-                            if (segmentPoints.length >= 2) {
-                              const segmentMidDistance = totalDistanceTraveled - (currentSegmentDistance / 2)
-                              const colorProgress = (segmentMidDistance / 200) % 1
-                              const rainbowColor = getRainbowColor(colorProgress)
-                              
-                              const options = {
-                                size,
-                                smoothing: 0.35,
-                                thinning: 0.2,
-                                streamline: 0.4,
-                                easing: (t: number) => t,
-                                start: { taper: 0, cap: true },
-                                end: { taper: 0, cap: true },
-                                last: i === currentStroke.length - 1,
-                              }
-                              
-                              const outlinePoints = getStroke(segmentPoints, options)
-                              const pathData = getSvgPathFromStroke(outlinePoints)
-                              
-                              segments.push(
-                                <Path
-                                  key={`live-${segmentStartIdx}`}
-                                  name={CAPTURE_OVERLAY_NAME}
-                                  data={pathData}
-                                  fill={rainbowColor}
-                                  opacity={opacity}
-                                  listening={false}
-                                />
-                              )
-                            }
-                            
-                            segmentStartIdx = Math.max(0, i - 2)
-                            currentSegmentDistance = SEGMENT_OVERLAP
-                          }
-                        }
-                        return <>{segments}</>
-                      }
-                      
-                      // Normal stroke
-                      return (
-                        <Path
-                          name={CAPTURE_OVERLAY_NAME}
-                          data={strokeResult.pathData}
-                          fill={selectedTool === 'eraser' ? '#000000' : color}
-                          opacity={opacity}
-                          listening={false}
-                          globalCompositeOperation={selectedTool === 'eraser' ? 'destination-out' : 'source-over'}
-                        />
-                      )
-                    })()
-                  }
+                  {isCurrentStrokeOnThisPaintLayer && (
+                    colorMode === 'rainbow' && selectedTool === 'brush' && currentStroke.length >= 2 ? (
+                      <RainbowSegmentsPath
+                        idPrefix="live"
+                        name={CAPTURE_OVERLAY_NAME}
+                        points={currentStroke}
+                        size={size}
+                        opacity={opacity}
+                        cacheable={false}
+                      />
+                    ) : (
+                      <Path
+                        name={CAPTURE_OVERLAY_NAME}
+                        data={getStrokePathData({
+                          points: currentStroke,
+                          color,
+                          size,
+                          opacity,
+                          isLive: true,
+                          isEraser: selectedTool === 'eraser',
+                          colorMode: selectedTool === 'eraser' ? 'solid' : colorMode,
+                        }).pathData}
+                        fill={selectedTool === 'eraser' ? '#000000' : color}
+                        opacity={opacity}
+                        listening={false}
+                        perfectDrawEnabled={false}
+                        globalCompositeOperation={selectedTool === 'eraser' ? 'destination-out' : 'source-over'}
+                      />
+                    )
+                  )}
                   </Group>
                 </Layer>
               )
@@ -1756,10 +1581,12 @@ const KonvaCanvasComponent = (props: KonvaCanvasProps, ref: React.Ref<CanvasRef>
 
             // Uploaded image layer
             if (layer.type === 'image') {
-              const image = uploadedImages.find(img => img._id === layer.id)
+              const image = uploadedImagesById.get(layer.id)
               const loadedImage = konvaImages.get(layer.id)
               
               if (!image || !loadedImage) return null
+              const layerStrokes = strokesByLayerId.get(layer.id)
+              const layerPendingStrokes = pendingStrokesByLayerId.get(layer.id)
               
               return (
                 <Layer 
@@ -1808,7 +1635,6 @@ const KonvaCanvasComponent = (props: KonvaCanvasProps, ref: React.Ref<CanvasRef>
                           x: node.x(),
                           y: node.y(),
                         })
-                        // Do not reset node scale here; let controlled props re-render with persisted values
                       }}
                       onTransformStart={() => {
                         const tr = transformerRef.current
@@ -1819,91 +1645,14 @@ const KonvaCanvasComponent = (props: KonvaCanvasProps, ref: React.Ref<CanvasRef>
                     />
                     
                     {/* Render persisted strokes for this image layer */}
-                    {strokes
-                      .filter(s => s.layerId === layer.id)
-                      .sort((a, b) => a.strokeOrder - b.strokeOrder)
-                      .map((stroke) => {
-                        const { pathData } = getStrokePathData({
-                          points: stroke.points,
-                          color: stroke.brushColor,
-                          size: stroke.brushSize,
-                          opacity: stroke.opacity,
-                          isPending: false,
-                          colorMode: stroke.colorMode,
-                        })
-                        if (!pathData) return null
-                        return (
-                          <Path
-                            key={stroke._id}
-                            data={pathData}
-                            fill={stroke.isEraser ? '#000000' : stroke.brushColor}
-                            opacity={stroke.opacity}
-                            globalCompositeOperation={stroke.isEraser ? 'destination-out' : 'source-over'}
-                          />
-                        )
-                      })}
+                    {layerStrokes && layerStrokes.length > 0 && (
+                      <PersistedStrokes strokes={layerStrokes} geometryOptions={strokeGeometryOptions} />
+                    )}
                     
                     {/* Render pending strokes targeting this image layer */}
-                    {Array.from(pendingStrokes.values()).filter(ps => ps.targetLayerId === layer.id).map((pendingStroke) => {
-                      if (pendingStroke.colorMode === 'rainbow' && !pendingStroke.isEraser && pendingStroke.points.length >= 2) {
-                        const segments: React.ReactElement[] = []
-                        const SEGMENT_LENGTH = 15
-                        const SEGMENT_OVERLAP = 5
-                        let totalDistanceTraveled = 0
-                        let currentSegmentDistance = 0
-                        let segmentStartIdx = 0
-                        for (let i = 1; i < pendingStroke.points.length; i++) {
-                          const dx = pendingStroke.points[i].x - pendingStroke.points[i - 1].x
-                          const dy = pendingStroke.points[i].y - pendingStroke.points[i - 1].y
-                          const distance = Math.sqrt(dx * dx + dy * dy)
-                          currentSegmentDistance += distance
-                          totalDistanceTraveled += distance
-                          if (currentSegmentDistance >= SEGMENT_LENGTH - SEGMENT_OVERLAP || i === pendingStroke.points.length - 1) {
-                            const segmentPoints = pendingStroke.points.slice(segmentStartIdx, i + 1)
-                            if (segmentPoints.length >= 2) {
-                              const segmentMidDistance = totalDistanceTraveled - (currentSegmentDistance / 2)
-                              const colorProgress = (segmentMidDistance / 200) % 1
-                              const rainbowColor = getRainbowColor(colorProgress)
-                              const options = {
-                                size: pendingStroke.size,
-                                smoothing: 0.35,
-                                thinning: 0.2,
-                                streamline: 0.4,
-                                easing: (t: number) => t,
-                                start: { taper: 0, cap: true },
-                                end: { taper: 0, cap: true },
-                                last: i === pendingStroke.points.length - 1,
-                              }
-                              const outlinePoints = getStroke(segmentPoints, options)
-                              const pathData = getSvgPathFromStroke(outlinePoints)
-                              segments.push(
-                                <Path
-                                  key={`${pendingStroke.id}-${segmentStartIdx}`}
-                                  data={pathData}
-                                  fill={rainbowColor}
-                                  opacity={pendingStroke.opacity || 1}
-                                />
-                              )
-                            }
-                            segmentStartIdx = Math.max(0, i - 2)
-                            currentSegmentDistance = SEGMENT_OVERLAP
-                          }
-                        }
-                        return <React.Fragment key={pendingStroke.id}>{segments}</React.Fragment>
-                      } else {
-                        const { pathData } = getStrokePathData(pendingStroke)
-                        if (!pathData) return null
-                        return (
-                          <Path
-                            key={pendingStroke.id}
-                            data={pathData}
-                            fill={pendingStroke.isEraser ? '#000000' : pendingStroke.color}
-                            opacity={pendingStroke.opacity || 1}
-                            globalCompositeOperation={pendingStroke.isEraser ? 'destination-out' : 'source-over'}
-                          />
-                        )
-                      }
-                    })}
+                    {layerPendingStrokes && layerPendingStrokes.length > 0 && (
+                      <PendingLayerStrokes strokes={layerPendingStrokes} geometryOptions={strokeGeometryOptions} />
+                    )}
                     
                     {/* Render current eraser stroke if erasing this layer */}
                     {isDrawing && currentStroke.length > 0 && selectedTool === 'eraser' && activeLayerId === layer.id && (
@@ -1918,26 +1667,41 @@ const KonvaCanvasComponent = (props: KonvaCanvasProps, ref: React.Ref<CanvasRef>
                           isEraser: true,
                         }).pathData}
                         fill="#000000"
+                        listening={false}
+                        perfectDrawEnabled={false}
                         globalCompositeOperation="destination-out"
                       />
                     )}
                     {/* Render current brush stroke if painting this image layer */}
                     {isDrawing && currentStroke.length > 0 && selectedTool === 'brush' && activeLayerId === layer.id && (
-                      <Path
-                        name={CAPTURE_OVERLAY_NAME}
-                        data={getStrokePathData({
-                          points: currentStroke,
-                          color,
-                          size,
-                          opacity,
-                          isLive: true,
-                          isEraser: false,
-                          colorMode,
-                        }).pathData}
-                        fill={color}
-                        opacity={opacity}
-                        globalCompositeOperation="source-over"
-                      />
+                      colorMode === 'rainbow' && currentStroke.length >= 2 ? (
+                        <RainbowSegmentsPath
+                          idPrefix={`live-img-${layer.id}`}
+                          name={CAPTURE_OVERLAY_NAME}
+                          points={currentStroke}
+                          size={size}
+                          opacity={opacity}
+                          cacheable={false}
+                        />
+                      ) : (
+                        <Path
+                          name={CAPTURE_OVERLAY_NAME}
+                          data={getStrokePathData({
+                            points: currentStroke,
+                            color,
+                            size,
+                            opacity,
+                            isLive: true,
+                            isEraser: false,
+                            colorMode,
+                          }).pathData}
+                          fill={color}
+                          opacity={opacity}
+                          listening={false}
+                          perfectDrawEnabled={false}
+                          globalCompositeOperation="source-over"
+                        />
+                      )
                     )}
                   </Group>
                 </Layer>
@@ -1946,10 +1710,12 @@ const KonvaCanvasComponent = (props: KonvaCanvasProps, ref: React.Ref<CanvasRef>
 
             // AI-generated image layer
             if (layer.type === 'ai-image') {
-              const aiImage = aiImages.find(img => img._id === layer.id)
+              const aiImage = aiImagesById.get(layer.id)
               const loadedImage = konvaImages.get(layer.id)
               
               if (!aiImage || !loadedImage) return null
+              const layerStrokes = strokesByLayerId.get(layer.id)
+              const layerPendingStrokes = pendingStrokesByLayerId.get(layer.id)
               
               return (
                 <Layer 
@@ -1998,7 +1764,6 @@ const KonvaCanvasComponent = (props: KonvaCanvasProps, ref: React.Ref<CanvasRef>
                           x: node.x(),
                           y: node.y(),
                         })
-                        // Do not reset node scale here; let controlled props re-render with persisted values
                       }}
                       onTransformStart={() => {
                         const tr = transformerRef.current
@@ -2009,91 +1774,14 @@ const KonvaCanvasComponent = (props: KonvaCanvasProps, ref: React.Ref<CanvasRef>
                     />
                     
                     {/* Render persisted strokes for this AI image layer */}
-                    {strokes
-                      .filter(s => s.layerId === layer.id)
-                      .sort((a, b) => a.strokeOrder - b.strokeOrder)
-                      .map((stroke) => {
-                        const { pathData } = getStrokePathData({
-                          points: stroke.points,
-                          color: stroke.brushColor,
-                          size: stroke.brushSize,
-                          opacity: stroke.opacity,
-                          isPending: false,
-                          colorMode: stroke.colorMode,
-                        })
-                        if (!pathData) return null
-                        return (
-                          <Path
-                            key={stroke._id}
-                            data={pathData}
-                            fill={stroke.isEraser ? '#000000' : stroke.brushColor}
-                            opacity={stroke.opacity}
-                            globalCompositeOperation={stroke.isEraser ? 'destination-out' : 'source-over'}
-                          />
-                        )
-                      })}
+                    {layerStrokes && layerStrokes.length > 0 && (
+                      <PersistedStrokes strokes={layerStrokes} geometryOptions={strokeGeometryOptions} />
+                    )}
                     
                     {/* Render pending strokes targeting this AI image layer */}
-                    {Array.from(pendingStrokes.values()).filter(ps => ps.targetLayerId === layer.id).map((pendingStroke) => {
-                      if (pendingStroke.colorMode === 'rainbow' && !pendingStroke.isEraser && pendingStroke.points.length >= 2) {
-                        const segments: React.ReactElement[] = []
-                        const SEGMENT_LENGTH = 15
-                        const SEGMENT_OVERLAP = 5
-                        let totalDistanceTraveled = 0
-                        let currentSegmentDistance = 0
-                        let segmentStartIdx = 0
-                        for (let i = 1; i < pendingStroke.points.length; i++) {
-                          const dx = pendingStroke.points[i].x - pendingStroke.points[i - 1].x
-                          const dy = pendingStroke.points[i].y - pendingStroke.points[i - 1].y
-                          const distance = Math.sqrt(dx * dx + dy * dy)
-                          currentSegmentDistance += distance
-                          totalDistanceTraveled += distance
-                          if (currentSegmentDistance >= SEGMENT_LENGTH - SEGMENT_OVERLAP || i === pendingStroke.points.length - 1) {
-                            const segmentPoints = pendingStroke.points.slice(segmentStartIdx, i + 1)
-                            if (segmentPoints.length >= 2) {
-                              const segmentMidDistance = totalDistanceTraveled - (currentSegmentDistance / 2)
-                              const colorProgress = (segmentMidDistance / 200) % 1
-                              const rainbowColor = getRainbowColor(colorProgress)
-                              const options = {
-                                size: pendingStroke.size,
-                                smoothing: 0.35,
-                                thinning: 0.2,
-                                streamline: 0.4,
-                                easing: (t: number) => t,
-                                start: { taper: 0, cap: true },
-                                end: { taper: 0, cap: true },
-                                last: i === pendingStroke.points.length - 1,
-                              }
-                              const outlinePoints = getStroke(segmentPoints, options)
-                              const pathData = getSvgPathFromStroke(outlinePoints)
-                              segments.push(
-                                <Path
-                                  key={`${pendingStroke.id}-${segmentStartIdx}`}
-                                  data={pathData}
-                                  fill={rainbowColor}
-                                  opacity={pendingStroke.opacity || 1}
-                                />
-                              )
-                            }
-                            segmentStartIdx = Math.max(0, i - 2)
-                            currentSegmentDistance = SEGMENT_OVERLAP
-                          }
-                        }
-                        return <React.Fragment key={pendingStroke.id}>{segments}</React.Fragment>
-                      } else {
-                        const { pathData } = getStrokePathData(pendingStroke)
-                        if (!pathData) return null
-                        return (
-                          <Path
-                            key={pendingStroke.id}
-                            data={pathData}
-                            fill={pendingStroke.isEraser ? '#000000' : pendingStroke.color}
-                            opacity={pendingStroke.opacity || 1}
-                            globalCompositeOperation={pendingStroke.isEraser ? 'destination-out' : 'source-over'}
-                          />
-                        )
-                      }
-                    })}
+                    {layerPendingStrokes && layerPendingStrokes.length > 0 && (
+                      <PendingLayerStrokes strokes={layerPendingStrokes} geometryOptions={strokeGeometryOptions} />
+                    )}
                     
                     {/* Render current eraser stroke if erasing this layer */}
                     {isDrawing && currentStroke.length > 0 && selectedTool === 'eraser' && activeLayerId === layer.id && (
@@ -2108,41 +1796,56 @@ const KonvaCanvasComponent = (props: KonvaCanvasProps, ref: React.Ref<CanvasRef>
                           isEraser: true,
                         }).pathData}
                         fill="#000000"
+                        listening={false}
+                        perfectDrawEnabled={false}
                         globalCompositeOperation="destination-out"
                       />
                     )}
                     {/* Render current brush stroke if painting this AI image layer */}
                     {isDrawing && currentStroke.length > 0 && selectedTool === 'brush' && activeLayerId === layer.id && (
-                      <Path
-                        name={CAPTURE_OVERLAY_NAME}
-                        data={getStrokePathData({
-                          points: currentStroke,
-                          color,
-                          size,
-                          opacity,
-                          isLive: true,
-                          isEraser: false,
-                          colorMode,
-                        }).pathData}
-                        fill={color}
-                        opacity={opacity}
-                        globalCompositeOperation="source-over"
-                      />
+                      colorMode === 'rainbow' && currentStroke.length >= 2 ? (
+                        <RainbowSegmentsPath
+                          idPrefix={`live-ai-${layer.id}`}
+                          name={CAPTURE_OVERLAY_NAME}
+                          points={currentStroke}
+                          size={size}
+                          opacity={opacity}
+                          cacheable={false}
+                        />
+                      ) : (
+                        <Path
+                          name={CAPTURE_OVERLAY_NAME}
+                          data={getStrokePathData({
+                            points: currentStroke,
+                            color,
+                            size,
+                            opacity,
+                            isLive: true,
+                            isEraser: false,
+                            colorMode,
+                          }).pathData}
+                          fill={color}
+                          opacity={opacity}
+                          listening={false}
+                          perfectDrawEnabled={false}
+                          globalCompositeOperation="source-over"
+                        />
+                      )
                     )}
                   </Group>
                 </Layer>
               )
-              }
+            }
 
-              return null
-            })}
+            return null
+          })}
 
           {/* Drawing layer for live strokes and cursors */}
           <Layer ref={drawingLayerRef} name={CAPTURE_OVERLAY_NAME} listening={false}>
             {/* Current stroke being drawn (only for non-eraser tools on non-paint layers) */}
             {isDrawing && currentStroke.length > 0 && selectedTool === 'brush' && 
               (() => {
-                const activeLayer = layers.find(l => l.id === activeLayerId)
+                const activeLayer = activeLayerId ? layersById.get(activeLayerId) : undefined
                 return !activeLayer || (activeLayer.type !== 'paint' && activeLayer.type !== 'stroke')
               })() && (
               <Path
@@ -2157,6 +1860,7 @@ const KonvaCanvasComponent = (props: KonvaCanvasProps, ref: React.Ref<CanvasRef>
                 fill={color}
                 opacity={opacity}
                 listening={false}
+                perfectDrawEnabled={false}
               />
             )}
 
@@ -2198,6 +1902,7 @@ const KonvaCanvasComponent = (props: KonvaCanvasProps, ref: React.Ref<CanvasRef>
                     fill={p.userColor}
                     stroke={p.isDrawing ? '#000000' : '#FFFFFF'}
                     strokeWidth={p.isDrawing ? 2 : 1}
+                    perfectDrawEnabled={false}
                   />
                   <Text
                     text={p.userName}
@@ -2209,73 +1914,63 @@ const KonvaCanvasComponent = (props: KonvaCanvasProps, ref: React.Ref<CanvasRef>
                     x={-20}
                     y={-25}
                     align="center"
+                    perfectDrawEnabled={false}
                   />
                 </Group>
               ))}
 
-            {/* Cursor size indicator */}
-            {(() => {
-              const activeLayer = layers.find(l => l.id === activeLayerId)
-              const hiddenLayer = !!activeLayer && activeLayer.visible === false && (selectedTool === 'brush' || selectedTool === 'eraser')
+            {/* Cursor size indicator — positioned imperatively via cursorGroupRef so pointermove causes zero React re-renders */}
+            {effectiveCanEdit && (selectedTool === 'brush' || selectedTool === 'eraser') && (() => {
+              const activeLayer = activeLayerId ? layersById.get(activeLayerId) : undefined
+              const hiddenLayer = !!activeLayer && activeLayer.visible === false
               // Mirror the handlePointerDown guard: erasing only works on paint/image/ai-image layers
               const eraserInvalidLayer = selectedTool === 'eraser' &&
                 (!activeLayer || !['paint', 'image', 'ai-image'].includes(activeLayer.type))
               const isDisabled = hiddenLayer || eraserInvalidLayer
-              if (!cursorPosition || !isMouseOverCanvas || (selectedTool !== 'brush' && selectedTool !== 'eraser')) return null
-              if (isDisabled) {
-                // Show a red X to indicate the tool can't act on the active layer
-                const len = Math.max(12, size) // ensure visible even for tiny brush sizes
-                const half = len / 2
-                return (
-                  <Group x={cursorPosition.x} y={cursorPosition.y} listening={false} opacity={0.9}>
-                    {/* faint circle backdrop for visibility */}
-                    <Circle radius={len * 0.6} stroke="#ff4d4d" strokeWidth={1} fill="rgba(255,0,0,0.08)" />
-                    <Line points={[-half, -half, half, half]} stroke="#ff0000" strokeWidth={2} lineCap="round" />
-                    <Line points={[-half, half, half, -half]} stroke="#ff0000" strokeWidth={2} lineCap="round" />
-                  </Group>
-                )
-              }
-              return colorMode === 'rainbow' && selectedTool === 'brush' ? (
-                // Rainbow cursor for rainbow mode
-                <Group x={cursorPosition.x} y={cursorPosition.y} listening={false}>
-                  {/* Create rainbow ring using arc segments */}
-                  {Array.from({ length: 12 }, (_, i) => {
-                    const startAngle = (i * 30) * Math.PI / 180
-                    const endAngle = ((i + 1) * 30) * Math.PI / 180
-                    const color = getRainbowColor(i / 12)
-                    
-                    return (
-                      <Arc
-                        key={i}
-                        angle={30}
-                        rotation={i * 30}
-                        innerRadius={size / 2 - 1}
-                        outerRadius={size / 2}
-                        fill={color}
-                        opacity={0.8}
+              const len = Math.max(12, size)
+              const half = len / 2
+              return (
+                <Group ref={cursorGroupRef} visible={false} listening={false}>
+                  {isDisabled ? (
+                    <Group opacity={0.9} listening={false}>
+                      <Circle radius={len * 0.6} stroke="#ff4d4d" strokeWidth={1} fill="rgba(255,0,0,0.08)" perfectDrawEnabled={false} />
+                      <Line points={[-half, -half, half, half]} stroke="#ff0000" strokeWidth={2} lineCap="round" perfectDrawEnabled={false} />
+                      <Line points={[-half, half, half, -half]} stroke="#ff0000" strokeWidth={2} lineCap="round" perfectDrawEnabled={false} />
+                    </Group>
+                  ) : colorMode === 'rainbow' && selectedTool === 'brush' ? (
+                    <Group listening={false}>
+                      {RAINBOW_CURSOR_ANGLES.map((seg) => (
+                        <Arc
+                          key={seg.index}
+                          angle={30}
+                          rotation={seg.rotation}
+                          innerRadius={size / 2 - 1}
+                          outerRadius={size / 2}
+                          fill={seg.color}
+                          opacity={0.8}
+                          perfectDrawEnabled={false}
+                        />
+                      ))}
+                      <Circle
+                        radius={size / 2 - 1}
+                        fill="rgba(255, 255, 255, 0.1)"
+                        listening={false}
+                        perfectDrawEnabled={false}
                       />
-                    )
-                  })}
-                  {/* Semi-transparent center */}
-                  <Circle
-                    radius={size / 2 - 1}
-                    fill="rgba(255, 255, 255, 0.1)"
-                    listening={false}
-                  />
+                    </Group>
+                  ) : (
+                    <Circle
+                      radius={size / 2}
+                      stroke={selectedTool === 'eraser' ? '#ff0000' : color}
+                      strokeWidth={1}
+                      fill={selectedTool === 'eraser' ? 'rgba(255, 0, 0, 0.1)' : color}
+                      fillOpacity={selectedTool === 'eraser' ? 0.1 : 0.2}
+                      listening={false}
+                      perfectDrawEnabled={false}
+                      opacity={0.8}
+                    />
+                  )}
                 </Group>
-              ) : (
-                // Normal cursor
-                <Circle
-                  x={cursorPosition.x}
-                  y={cursorPosition.y}
-                  radius={size / 2}
-                  stroke={selectedTool === 'eraser' ? '#ff0000' : color}
-                  strokeWidth={1}
-                  fill={selectedTool === 'eraser' ? 'rgba(255, 0, 0, 0.1)' : color}
-                  fillOpacity={selectedTool === 'eraser' ? 0.1 : 0.2}
-                  listening={false}
-                  opacity={0.8}
-                />
               )
             })()}
           </Layer>
@@ -2331,5 +2026,5 @@ const KonvaCanvasComponent = (props: KonvaCanvasProps, ref: React.Ref<CanvasRef>
     )
 }
 
-export const KonvaCanvas = forwardRef(KonvaCanvasComponent)
+export const KonvaCanvas = memo(forwardRef(KonvaCanvasComponent))
 KonvaCanvas.displayName = 'KonvaCanvas'

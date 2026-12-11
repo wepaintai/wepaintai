@@ -1,20 +1,12 @@
-import React, { useRef, useState, useEffect, useCallback } from 'react'
+import React, { Suspense, lazy, useRef, useState, useEffect, useCallback, useMemo } from 'react'
 import { useAuthState } from '../lib/auth-client'
 import { KonvaCanvas, CanvasRef } from './KonvaCanvas'
 import { ToolPanel, Layer } from './ToolPanel'
 import { type BrushSettings } from './BrushSettingsModal'
-import { AdminPanel } from './AdminPanel' // Import AdminPanel
-import { SessionInfo } from './SessionInfo'
 import { PresenceStrip, activeCollaborators } from './PresenceStrip'
 import { SyncStatusBanner } from './SyncStatusBanner'
 import { discardPendingStrokes } from '../lib/syncStatus'
-import { P2PStatus } from './P2PStatus'
-import { P2PDebugPanel } from './P2PDebugPanel'
-import { ImageUploadModal } from './ImageUploadModal'
-import { AIGenerationModal } from './AIGenerationModal'
-import { BackgroundRemovalModal } from './BackgroundRemovalModal'
-import { MergeTwoModal } from './MergeTwoModal'
-import { ExportModal, buildExportFilename } from './ExportModal'
+import { buildExportFilename } from '../utils/exportFilename'
 import { TokenDisplay } from './TokenDisplay'
 import { useConnectionStatus } from '../hooks/useConnectionStatus'
 import { shouldShowAdminFeatures } from '../utils/environment'
@@ -36,6 +28,16 @@ import {
   touchRecentGuestSession,
   removeRecentGuestSession,
 } from '../utils/guestKey'
+
+const AdminPanel = lazy(() => import('./AdminPanel').then((m) => ({ default: m.AdminPanel })))
+const SessionInfo = lazy(() => import('./SessionInfo').then((m) => ({ default: m.SessionInfo })))
+const P2PStatus = lazy(() => import('./P2PStatus').then((m) => ({ default: m.P2PStatus })))
+const P2PDebugPanel = lazy(() => import('./P2PDebugPanel').then((m) => ({ default: m.P2PDebugPanel })))
+const ImageUploadModal = lazy(() => import('./ImageUploadModal').then((m) => ({ default: m.ImageUploadModal })))
+const AIGenerationModal = lazy(() => import('./AIGenerationModal').then((m) => ({ default: m.AIGenerationModal })))
+const BackgroundRemovalModal = lazy(() => import('./BackgroundRemovalModal').then((m) => ({ default: m.BackgroundRemovalModal })))
+const MergeTwoModal = lazy(() => import('./MergeTwoModal').then((m) => ({ default: m.MergeTwoModal })))
+const ExportModal = lazy(() => import('./ExportModal').then((m) => ({ default: m.ExportModal })))
 
 // Constant linear easing avoids invalidating KonvaCanvas stroke memoization on re-render
 const LINEAR_EASING = (t: number) => t
@@ -60,35 +62,41 @@ function BackgroundRemovalModalWrapper({
   const [isLoading, setIsLoading] = useState(true)
   
   useEffect(() => {
-    // Capture canvas data after a small delay
+    let cancelled = false
+    let innerTimer: ReturnType<typeof setTimeout> | undefined
+
     const captureCanvas = () => {
-      if (canvasRef.current) {
-        canvasRef.current.forceRedraw()
-        
-        setTimeout(() => {
-          if (canvasRef.current) {
-            const data = canvasRef.current.captureContent('processing')?.dataUrl || ''
-            setCanvasData(data)
-            setIsLoading(false)
-          }
-        }, 200)
-      }
+      if (cancelled || !canvasRef.current) return
+      canvasRef.current.forceRedraw()
+
+      innerTimer = setTimeout(() => {
+        if (cancelled || !canvasRef.current) return
+        const data = canvasRef.current.captureContent('processing')?.dataUrl || ''
+        setCanvasData(data)
+        setIsLoading(false)
+      }, 200)
     }
     
     const timer = setTimeout(captureCanvas, 500)
-    return () => clearTimeout(timer)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+      if (innerTimer !== undefined) clearTimeout(innerTimer)
+    }
   }, [canvasRef])
   
   return (
-    <BackgroundRemovalModal
-      isOpen={!isLoading}
-      onClose={onClose}
-      sessionId={sessionId}
-      canvasDataUrl={canvasData}
-      layers={layers}
-      activeLayerId={activeLayerId || undefined}
-      onRemovalComplete={onRemovalComplete}
-    />
+    <Suspense fallback={null}>
+      <BackgroundRemovalModal
+        isOpen={!isLoading}
+        onClose={onClose}
+        sessionId={sessionId}
+        canvasDataUrl={canvasData}
+        layers={layers}
+        activeLayerId={activeLayerId || undefined}
+        onRemovalComplete={onRemovalComplete}
+      />
+    </Suspense>
   )
 }
 
@@ -109,75 +117,68 @@ function AIGenerationModalWrapper({
   strokes: any[]
 }) {
   const [canvasData, setCanvasData] = useState<string>('')
-  const [isLoading, setIsLoading] = useState(true)
   const [dimensions, setDimensions] = useState({ width: 800, height: 600 })
-  
+  const hasContentRef = useRef(
+    (strokes && strokes.length > 0) ||
+      layers.some((layer) => layer.type === 'image' || layer.type === 'ai-image')
+  )
+
+  // Capture the canvas snapshot once when the modal opens instead of
+  // re-encoding a full PNG on every collaborator stroke while the modal is open.
   useEffect(() => {
-    // Check if we have any content to capture (strokes OR images)
-    const hasStrokes = strokes && strokes.length > 0
-    const hasImages = layers.some(layer => layer.type === 'image' || layer.type === 'ai-image')
-    
-    if (!hasStrokes && !hasImages) {
-      // console.log('[AIGenerationModalWrapper] No content to capture (no strokes or images)')
-      // Set a blank canvas data URL instead of staying in loading state
+    if (!hasContentRef.current) {
       setCanvasData('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=')
-      setIsLoading(false)
       return
     }
-    
-    // Capture canvas data after a small delay to ensure layers are rendered
+
+    let cancelled = false
+    let innerTimer: ReturnType<typeof setTimeout> | undefined
+    let retryTimer: ReturnType<typeof setTimeout> | undefined
+
     const captureCanvas = () => {
-      if (canvasRef.current) {
-        // console.log('[AIGenerationModalWrapper] About to capture canvas data')
-        // console.log('[AIGenerationModalWrapper] Layers available:', layers.length)
-        // console.log('[AIGenerationModalWrapper] Strokes available:', strokes?.length || 0)
-        // console.log('[AIGenerationModalWrapper] Has images:', layers.some(layer => layer.type === 'image' || layer.type === 'ai-image'))
-        
-        // Force canvas redraw before capturing
-        canvasRef.current.forceRedraw()
-        
-        // Wait a bit after forcing redraw
-        setTimeout(() => {
-          if (canvasRef.current) {
-            const data = canvasRef.current.captureContent('processing')?.dataUrl || ''
-            const dims = canvasRef.current.getDimensions() || { width: 800, height: 600 }
-            
-            // console.log('[AIGenerationModalWrapper] Canvas data captured after redraw:', data.length)
-            setCanvasData(data)
-            setDimensions(dims)
-            setIsLoading(false)
-            
-            // If still empty, try again after another delay
-            if (!data || data.length === 0) {
-              console.warn('[AIGenerationModalWrapper] Canvas data empty, retrying...')
-              setTimeout(() => {
-                const retryData = canvasRef.current?.captureContent('processing')?.dataUrl || ''
-                if (retryData && retryData.length > 0) {
-                  // console.log('[AIGenerationModalWrapper] Retry successful:', retryData.length)
-                  setCanvasData(retryData)
-                }
-              }, 500)
+      if (cancelled || !canvasRef.current) return
+      canvasRef.current.forceRedraw()
+
+      innerTimer = setTimeout(() => {
+        if (cancelled || !canvasRef.current) return
+        const data = canvasRef.current.captureContent('processing')?.dataUrl || ''
+        const dims = canvasRef.current.getDimensions() || { width: 800, height: 600 }
+        setCanvasData(data)
+        setDimensions(dims)
+
+        if (!data) {
+          retryTimer = setTimeout(() => {
+            if (cancelled) return
+            const retryData = canvasRef.current?.captureContent('processing')?.dataUrl || ''
+            if (retryData) {
+              setCanvasData(retryData)
             }
-          }
-        }, 200)
-      }
+          }, 500)
+        }
+      }, 200)
     }
-    
-    // Initial delay to let canvas layers render
-    const timer = setTimeout(captureCanvas, 500) // Increased delay
-    return () => clearTimeout(timer)
-  }, [canvasRef, strokes, layers]) // Add layers as dependency too
+
+    const timer = setTimeout(captureCanvas, 500)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+      if (innerTimer !== undefined) clearTimeout(innerTimer)
+      if (retryTimer !== undefined) clearTimeout(retryTimer)
+    }
+  }, [canvasRef])
   
   return (
-    <AIGenerationModal
-      isOpen={true}
-      onClose={onClose}
-      sessionId={sessionId}
-      canvasDataUrl={canvasData}
-      canvasWidth={dimensions.width}
-      canvasHeight={dimensions.height}
-      onGenerationComplete={onGenerationComplete}
-    />
+    <Suspense fallback={null}>
+      <AIGenerationModal
+        isOpen={true}
+        onClose={onClose}
+        sessionId={sessionId}
+        canvasDataUrl={canvasData}
+        canvasWidth={dimensions.width}
+        canvasHeight={dimensions.height}
+        onGenerationComplete={onGenerationComplete}
+      />
+    </Suspense>
   )
 }
 
@@ -312,12 +313,19 @@ export function PaintingView() {
   } = editor
   const connectionStatus = useConnectionStatus()
 
+  // Fingerprint rendered canvas content so idle 30s thumbnail ticks skip stage capture
+  const thumbnailContentKey = useMemo(
+    () => `${rawStrokes.length}:${layers.length}:${session?.lastModified ?? 0}`,
+    [rawStrokes.length, layers.length, session?.lastModified],
+  )
+
   // Thumbnail generation (editors only — avoid unauthorized mutation spam in view-only mode)
   const { generateNow: generateThumbnail } = useThumbnailGenerator({
     sessionId: validSessionId || undefined,
     canvasRef,
     interval: 30000, // Generate thumbnail every 30 seconds
-    enabled: sessionReady && canEdit
+    enabled: sessionReady && canEdit,
+    contentKey: thumbnailContentKey,
   })
   const [activePaintLayerId, setActivePaintLayerId] = useState<string | null>(null)
 
@@ -542,14 +550,20 @@ export function PaintingView() {
     setActivePaintLayerId(null)
   }, [sessionId])
 
+  const strokeThumbnailTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  useEffect(() => () => {
+    if (strokeThumbnailTimerRef.current) clearTimeout(strokeThumbnailTimerRef.current)
+  }, [])
+
   const handleStrokeEnd = useCallback(() => {
     if (!canEdit) return
     // Mark that we have at least one local stroke in this session
     setHasLocalStrokes(true)
-    
-    // Generate thumbnail after stroke ends
-    setTimeout(() => {
-      // console.log('[PaintingView] Triggering thumbnail generation after stroke')
+
+    // Debounce thumbnail capture across rapid successive strokes
+    if (strokeThumbnailTimerRef.current) clearTimeout(strokeThumbnailTimerRef.current)
+    strokeThumbnailTimerRef.current = setTimeout(() => {
+      strokeThumbnailTimerRef.current = null
       generateThumbnail()
     }, 1000)
   }, [canEdit, generateThumbnail])
@@ -967,33 +981,97 @@ export function PaintingView() {
     canvasRef.current?.forceRedraw?.()
   }, [sessionId, canEdit, layers, reorderLayer])
 
-  const handleLayerOpacityChange = useCallback(async (layerId: string, opacity: number) => {
+  const commitLayerOpacity = useCallback(async (layerId: string, nextOpacity: number) => {
     if (!canEdit) return
-    // Check if it's a paint layer
     const paintLayer = paintLayers?.find(layer => layer._id === layerId)
     if (paintLayer) {
       await updatePaintLayer({
         layerId: paintLayer._id,
-        opacity,
+        opacity: nextOpacity,
       })
-      // Force canvas redraw
       canvasRef.current?.forceRedraw?.()
       return
     }
 
-    // Check if it's an uploaded image
     const uploadedImage = uploadedImages.find(img => img._id === layerId)
     if (uploadedImage) {
-      await updateImageTransform(uploadedImage._id, { opacity })
+      await updateImageTransform(uploadedImage._id, { opacity: nextOpacity })
       return
     }
 
-    // Check if it's an AI image
     const aiImage = aiImages.find(img => img._id === layerId)
     if (aiImage) {
-      await updateAIImageTransform(aiImage._id, { opacity })
+      await updateAIImageTransform(aiImage._id, { opacity: nextOpacity })
     }
   }, [canEdit, uploadedImages, aiImages, paintLayers, updateImageTransform, updateAIImageTransform, updatePaintLayer])
+
+  const commitLayerOpacityRef = useRef(commitLayerOpacity)
+  useEffect(() => {
+    commitLayerOpacityRef.current = commitLayerOpacity
+  }, [commitLayerOpacity])
+  const opacityThrottleRef = useRef<Map<string, { lastSent: number; pending?: number; timer?: ReturnType<typeof setTimeout> }>>(new Map())
+
+  useEffect(() => {
+    const map = opacityThrottleRef.current
+    return () => {
+      for (const entry of map.values()) {
+        if (entry.timer) clearTimeout(entry.timer)
+      }
+      map.clear()
+    }
+  }, [])
+
+  // Throttle layer opacity writes to at most ~12 Hz (leading + trailing) so
+  // dragging a layer opacity slider doesn't spam 60 Convex mutations/sec.
+  const handleLayerOpacityChange = useCallback((layerId: string, nextOpacity: number) => {
+    if (!canEdit) return
+    const THROTTLE_MS = 80
+    const now = Date.now()
+    const map = opacityThrottleRef.current
+    let entry = map.get(layerId)
+    if (!entry) {
+      entry = { lastSent: 0 }
+      map.set(layerId, entry)
+    }
+
+    const elapsed = now - entry.lastSent
+    if (elapsed >= THROTTLE_MS) {
+      if (entry.timer) {
+        clearTimeout(entry.timer)
+        entry.timer = undefined
+      }
+      entry.pending = undefined
+      entry.lastSent = now
+      void commitLayerOpacityRef.current(layerId, nextOpacity)
+    } else {
+      entry.pending = nextOpacity
+      if (!entry.timer) {
+        entry.timer = setTimeout(() => {
+          const current = map.get(layerId)
+          if (!current) return
+          current.timer = undefined
+          if (current.pending !== undefined) {
+            const val = current.pending
+            current.pending = undefined
+            current.lastSent = Date.now()
+            void commitLayerOpacityRef.current(layerId, val)
+          }
+        }, THROTTLE_MS - elapsed)
+      }
+    }
+  }, [canEdit])
+
+  const handleMergeTwo = useCallback(() => {
+    if (canEdit) setShowMergeTwo(true)
+  }, [canEdit])
+
+  const handleActiveLayerChange = useCallback((layerId: string) => {
+    setActiveLayerId(layerId)
+    const layer = layers.find(l => l.id === layerId)
+    if (layer && layer.type === 'paint') {
+      setActivePaintLayerId(layerId)
+    }
+  }, [layers])
 
   // Handle creating new paint layer
   const handleCreatePaintLayer = useCallback(async () => {
@@ -1108,27 +1186,27 @@ export function PaintingView() {
         }`}
       />
       {adminFeaturesEnabled && (
-        <SessionInfo
-          sessionId={sessionId}
-          userCount={activeCollaborators(presence, currentUser.id, selfPresenceId).length + 1}
-          currentUser={currentUser}
-        />
-      )}
-      {adminFeaturesEnabled && (
-        <P2PStatus
-          isConnected={isP2PConnected}
-          connectionMode={connectionMode}
-          liveStore={p2pLiveStore}
-          className="absolute bottom-2 left-2 z-10"
-        />
-      )}
-      {/* Debug panel - only in development and when admin features are enabled */}
-      {process.env.NODE_ENV === 'development' && adminFeaturesEnabled && (
-        <P2PDebugPanel
-          isConnected={isP2PConnected}
-          connectionMode={connectionMode}
-          liveStore={p2pLiveStore}
-        />
+        <Suspense fallback={null}>
+          <SessionInfo
+            sessionId={sessionId}
+            userCount={activeCollaborators(presence, currentUser.id, selfPresenceId).length + 1}
+            currentUser={currentUser}
+          />
+          <P2PStatus
+            isConnected={isP2PConnected}
+            connectionMode={connectionMode}
+            liveStore={p2pLiveStore}
+            className="absolute bottom-2 left-2 z-10"
+          />
+          {/* Debug panel - only in development and when admin features are enabled */}
+          {process.env.NODE_ENV === 'development' && (
+            <P2PDebugPanel
+              isConnected={isP2PConnected}
+              connectionMode={connectionMode}
+              liveStore={p2pLiveStore}
+            />
+          )}
+        </Suspense>
       )}
       <ToolPanel
         sessionId={sessionId}
@@ -1145,23 +1223,16 @@ export function PaintingView() {
         isClearing={isClearing}
         isExporting={isExporting}
         onNewCanvas={startNewPainting}
-        onOpenSession={(id) => switchToSession(id)}
+        onOpenSession={switchToSession}
         onImageUpload={handleImageUpload}
         onAIGenerate={handleAIGenerate}
         onBackgroundRemoval={handleBackgroundRemoval}
-        onMergeTwo={() => { if (canEdit) setShowMergeTwo(true) }}
+        onMergeTwo={handleMergeTwo}
         selectedTool={selectedTool}
         onToolChange={handleToolChange}
         layers={layers}
         activeLayerId={activeLayerId}
-        onActiveLayerChange={(layerId) => {
-          setActiveLayerId(layerId)
-          // If a paint layer is selected, update the active paint layer
-          const layer = layers.find(l => l.id === layerId)
-          if (layer && layer.type === 'paint') {
-            setActivePaintLayerId(layerId)
-          }
-        }}
+        onActiveLayerChange={handleActiveLayerChange}
         onLayerVisibilityChange={handleLayerVisibilityChange}
         onLayerReorder={handleLayerReorder}
         onLayerDelete={handleLayerDelete}
@@ -1214,16 +1285,18 @@ export function PaintingView() {
         </div>
       )}
       {showImageUpload && (
-        <ImageUploadModal
-          sessionId={sessionId}
-          onImageUploaded={handleImageUploaded}
-          onClose={() => {
-            setShowImageUpload(false)
-            setSelectedTool('brush')
-          }}
-          canvasWidth={canvasRef.current?.getDimensions().width}
-          canvasHeight={canvasRef.current?.getDimensions().height}
-        />
+        <Suspense fallback={null}>
+          <ImageUploadModal
+            sessionId={sessionId}
+            onImageUploaded={handleImageUploaded}
+            onClose={() => {
+              setShowImageUpload(false)
+              setSelectedTool('brush')
+            }}
+            canvasWidth={canvasRef.current?.getDimensions().width}
+            canvasHeight={canvasRef.current?.getDimensions().height}
+          />
+        </Suspense>
       )}
       {showAIGeneration && sessionId && (
         <AIGenerationModalWrapper
@@ -1252,49 +1325,56 @@ export function PaintingView() {
         />
       )}
       {showMergeTwo && sessionId && (
-        <MergeTwoModal
-          isOpen={showMergeTwo}
-          onClose={() => {
-            setShowMergeTwo(false)
-            setSelectedTool('brush')
-          }}
-          sessionId={sessionId}
-          layers={layers}
-          onMergeComplete={handleAIGenerationComplete}
-        />
+        <Suspense fallback={null}>
+          <MergeTwoModal
+            isOpen={showMergeTwo}
+            onClose={() => {
+              setShowMergeTwo(false)
+              setSelectedTool('brush')
+            }}
+            sessionId={sessionId}
+            layers={layers}
+            onMergeComplete={handleAIGenerationComplete}
+          />
+        </Suspense>
       )}
       {/* Admin Panel - only rendered when admin features are enabled */}
-      {adminFeaturesEnabled && (
-        <AdminPanel
-          isVisible={isAdminPanelVisible}
-          onClose={toggleAdminPanel}
-          size={size}
-          onSizeChange={setSize}
-          smoothing={brushSettings.smoothing}
-          onSmoothingChange={(value) => setBrushSettings(prev => ({ ...prev, smoothing: value }))}
-          thinning={brushSettings.thinning}
-          onThinningChange={(value) => setBrushSettings(prev => ({ ...prev, thinning: value }))}
-          streamline={brushSettings.streamline}
-          onStreamlineChange={(value) => setBrushSettings(prev => ({ ...prev, streamline: value }))}
-          startTaper={brushSettings.startTaper}
-          onStartTaperChange={(value) => setBrushSettings(prev => ({ ...prev, startTaper: value }))}
-          startCap={startCap}
-          onStartCapChange={() => {}} // Cap settings are constant for now
-          endTaper={brushSettings.endTaper}
-          onEndTaperChange={(value) => setBrushSettings(prev => ({ ...prev, endTaper: value }))}
-          endCap={endCap}
-          onEndCapChange={() => {}} // Cap settings are constant for now
-        />
+      {adminFeaturesEnabled && isAdminPanelVisible && (
+        <Suspense fallback={null}>
+          <AdminPanel
+            isVisible={isAdminPanelVisible}
+            onClose={toggleAdminPanel}
+            size={size}
+            onSizeChange={setSize}
+            smoothing={brushSettings.smoothing}
+            onSmoothingChange={(value) => setBrushSettings(prev => ({ ...prev, smoothing: value }))}
+            thinning={brushSettings.thinning}
+            onThinningChange={(value) => setBrushSettings(prev => ({ ...prev, thinning: value }))}
+            streamline={brushSettings.streamline}
+            onStreamlineChange={(value) => setBrushSettings(prev => ({ ...prev, streamline: value }))}
+            startTaper={brushSettings.startTaper}
+            onStartTaperChange={(value) => setBrushSettings(prev => ({ ...prev, startTaper: value }))}
+            startCap={startCap}
+            onStartCapChange={() => {}} // Cap settings are constant for now
+            endTaper={brushSettings.endTaper}
+            onEndTaperChange={(value) => setBrushSettings(prev => ({ ...prev, endTaper: value }))}
+            endCap={endCap}
+            onEndCapChange={() => {}} // Cap settings are constant for now
+          />
+        </Suspense>
       )}
 
-
       {/* Export modal for iOS devices */}
-      <ExportModal
-        isOpen={showExportModal}
-        onClose={() => setShowExportModal(false)}
-        canvasDataUrl={exportCanvasDataUrl}
-        defaultFilename={buildExportFilename(session?.name)}
-      />
+      {showExportModal && (
+        <Suspense fallback={null}>
+          <ExportModal
+            isOpen={showExportModal}
+            onClose={() => setShowExportModal(false)}
+            canvasDataUrl={exportCanvasDataUrl}
+            defaultFilename={buildExportFilename(session?.name)}
+          />
+        </Suspense>
+      )}
     </div>
       </PaintingEditorProvider>
       </ClipboardProvider>

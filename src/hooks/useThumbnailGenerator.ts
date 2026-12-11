@@ -10,6 +10,12 @@ interface UseThumbnailGeneratorOptions {
   canvasRef: React.RefObject<CanvasRef | null>
   interval?: number
   enabled?: boolean
+  /**
+   * Optional fingerprint of rendered canvas content (e.g., stroke/layer counts
+   * and lastModified). When provided, background interval ticks skip expensive
+   * stage rasterization + getImageData() if nothing changed since last capture.
+   */
+  contentKey?: string
 }
 
 async function isAllWhiteThumbnail(dataUrl: string): Promise<boolean> {
@@ -42,23 +48,38 @@ export function useThumbnailGenerator({
   canvasRef,
   interval = 30000,
   enabled = true,
+  contentKey,
 }: UseThumbnailGeneratorOptions) {
   const updateThumbnail = useMutation(api.paintingSessions.updateSessionThumbnail)
   const lastThumbnailRef = useRef('')
+  const lastCapturedContentKeyRef = useRef<string | undefined>(undefined)
+  const contentKeyRef = useRef<string | undefined>(contentKey)
   const inFlightRef = useRef<Promise<void> | null>(null)
   const pendingSkipBlankRef = useRef<boolean | null>(null)
   const activeSessionRef = useRef(sessionId)
 
   useEffect(() => {
+    contentKeyRef.current = contentKey
+  }, [contentKey])
+
+  useEffect(() => {
     activeSessionRef.current = sessionId
     lastThumbnailRef.current = ''
+    lastCapturedContentKeyRef.current = undefined
     inFlightRef.current = null
     pendingSkipBlankRef.current = null
   }, [sessionId])
 
   const generateThumbnail = useCallback(
-    async (skipBlank: boolean) => {
+    async (skipBlank: boolean, force = false) => {
       if (!sessionId || !canvasRef.current) return
+      if (
+        !force &&
+        contentKeyRef.current !== undefined &&
+        contentKeyRef.current === lastCapturedContentKeyRef.current
+      ) {
+        return
+      }
       if (inFlightRef.current) {
         pendingSkipBlankRef.current =
           pendingSkipBlankRef.current === null
@@ -76,6 +97,7 @@ export function useThumbnailGenerator({
         try {
           while (activeSessionRef.current === targetSessionId) {
             try {
+              const capturedKey = contentKeyRef.current
               const capture = canvasRef.current?.captureContent('thumbnail')
               if (capture && capture.dataUrl !== lastThumbnailRef.current) {
                 const shouldSkip = nextSkipBlank && (await isAllWhiteThumbnail(capture.dataUrl))
@@ -89,8 +111,13 @@ export function useThumbnailGenerator({
 
                   if (activeSessionRef.current === targetSessionId) {
                     lastThumbnailRef.current = capture.dataUrl
+                    lastCapturedContentKeyRef.current = capturedKey
                   }
+                } else if (activeSessionRef.current === targetSessionId) {
+                  lastCapturedContentKeyRef.current = capturedKey
                 }
+              } else if (activeSessionRef.current === targetSessionId) {
+                lastCapturedContentKeyRef.current = capturedKey
               }
             } catch (error) {
               console.error('[ThumbnailGenerator] Error generating thumbnail:', error)
@@ -132,7 +159,7 @@ export function useThumbnailGenerator({
     }
   }, [enabled, generateThumbnail, interval, sessionId])
 
-  const generateNow = useCallback(() => generateThumbnail(false), [generateThumbnail])
+  const generateNow = useCallback(() => generateThumbnail(false, true), [generateThumbnail])
 
   return { generateNow }
 }

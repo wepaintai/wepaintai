@@ -1,4 +1,4 @@
-import React from 'react'
+import React, { memo } from 'react'
 import { Eye } from 'lucide-react'
 import { Id } from '../../convex/_generated/dataModel'
 import type { UserPresence } from '../hooks/usePaintingSession'
@@ -51,7 +51,7 @@ export function activeCollaborators(
   })
 }
 
-export function PresenceStrip({ presence, currentUser, selfPresenceId, connectionStatus, readOnly = false }: PresenceStripProps) {
+export const PresenceStrip = memo(function PresenceStrip({ presence, currentUser, selfPresenceId, connectionStatus, readOnly = false }: PresenceStripProps) {
   const collaborators = activeCollaborators(presence, currentUser.id, selfPresenceId)
 
   const onlineCount = collaborators.length + 1
@@ -127,4 +127,4 @@ export function PresenceStrip({ presence, currentUser, selfPresenceId, connectio
       </span>
     </div>
   )
-}
+})
