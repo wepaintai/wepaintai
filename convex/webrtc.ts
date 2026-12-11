@@ -1,7 +1,11 @@
 import { mutation, query, internalMutation, type MutationCtx, type QueryCtx } from "./_generated/server";
 import { v } from "convex/values";
 import { Id } from "./_generated/dataModel";
+import { internal } from "./_generated/api";
 import { assertCanModifySession } from "./sessionAuth";
+
+/** Max rows a cleanup run deletes before rescheduling itself. */
+const CLEANUP_BATCH_SIZE = 200;
 
 /**
  * Authorization: allow owner, guest owner, or valid editKey collaborator,
@@ -214,16 +218,21 @@ export const leaveP2PSession = mutation({
 export const cleanupOldSignals = internalMutation({
   args: {},
   returns: v.null(),
-  handler: async (ctx) => {
+  handler: async (ctx): Promise<null> => {
     const oneMinuteAgo = Date.now() - 60 * 1000;
     
     const oldSignals = await ctx.db
       .query("webrtcSignals")
       .withIndex("by_timestamp", (q) => q.lt("timestamp", oneMinuteAgo))
-      .take(200);
+      .take(CLEANUP_BATCH_SIZE);
     
     await Promise.all(oldSignals.map((signal) => ctx.db.delete(signal._id)));
-    
+
+    // Bounded batch: keep draining a backlog instead of waiting for the next cron tick.
+    if (oldSignals.length === CLEANUP_BATCH_SIZE) {
+      await ctx.scheduler.runAfter(0, internal.webrtc.cleanupOldSignals, {});
+    }
+
     return null;
   },
 });

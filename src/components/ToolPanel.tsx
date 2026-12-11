@@ -483,9 +483,30 @@ const LayerItem = React.memo(({
   const [confirmingDelete, setConfirmingDelete] = React.useState(false)
   const deleteConfirmTimeoutRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
   const displayedOpacity = draggingOpacity ?? layer.opacity
+  const releaseOpacityListenerRef = React.useRef<(() => void) | null>(null)
+
+  // End a slider drag wherever the pointer is released (it may leave the input),
+  // so the local override never outlives the gesture and hides remote updates.
+  const beginOpacityDrag = React.useCallback(() => {
+    releaseOpacityListenerRef.current?.()
+    const release = () => {
+      setDraggingOpacity(null)
+      window.removeEventListener('pointerup', release, true)
+      window.removeEventListener('pointercancel', release, true)
+      releaseOpacityListenerRef.current = null
+    }
+    window.addEventListener('pointerup', release, true)
+    window.addEventListener('pointercancel', release, true)
+    releaseOpacityListenerRef.current = release
+  }, [])
+
+  React.useEffect(() => {
+    if (!showOpacitySlider) setDraggingOpacity(null)
+  }, [showOpacitySlider])
 
   React.useEffect(() => () => {
     if (deleteConfirmTimeoutRef.current) clearTimeout(deleteConfirmTimeoutRef.current)
+    releaseOpacityListenerRef.current?.()
   }, [])
   
   return (
@@ -597,7 +618,7 @@ const LayerItem = React.memo(({
               setDraggingOpacity(nextOpacity)
               onOpacityChange(nextOpacity)
             }}
-            onPointerUp={() => setDraggingOpacity(null)}
+            onPointerDown={beginOpacityDrag}
             onBlur={() => setDraggingOpacity(null)}
             className="w-full h-1 bg-white/20 rounded-full appearance-none cursor-pointer"
             style={{
@@ -696,6 +717,11 @@ export const ToolPanel = React.memo(function ToolPanel({
   const [draggingDetached, setDraggingDetached] = React.useState<null | { id: TabId; offsetX: number; offsetY: number }>(null)
   const [autoCollapsed, setAutoCollapsed] = React.useState(false)
   const { isLibraryModalOpen, openLibrary, closeLibrary } = useLibrary()
+  // Keep LibraryModal mounted after first open so its delete-undo state survives closing it
+  const [libraryMounted, setLibraryMounted] = React.useState(false)
+  React.useEffect(() => {
+    if (isLibraryModalOpen) setLibraryMounted(true)
+  }, [isLibraryModalOpen])
   const [showBrushSettings, setShowBrushSettings] = React.useState(false)
   const [confirmingClear, setConfirmingClear] = React.useState(false)
   const clearConfirmTimeoutRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -1523,7 +1549,7 @@ export const ToolPanel = React.memo(function ToolPanel({
           )}
         </>
       )}
-      {isLibraryModalOpen && (
+      {(isLibraryModalOpen || libraryMounted) && (
         <Suspense fallback={null}>
           <LibraryModal
             isOpen={isLibraryModalOpen}

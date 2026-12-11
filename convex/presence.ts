@@ -1,12 +1,16 @@
 import { mutation, query, internalMutation, type MutationCtx } from "./_generated/server";
 import { v } from "convex/values";
 import type { Doc, Id } from "./_generated/dataModel";
+import { internal } from "./_generated/api";
 import {
   assertCanModifySession,
   canReadSession,
   keysMatch,
   resolveAuthenticatedUser,
 } from "./sessionAuth";
+
+/** Max rows a cleanup run deletes before rescheduling itself. */
+const CLEANUP_BATCH_SIZE = 200;
 
 function generateLeaveToken(): string {
   const bytes = new Uint8Array(24);
@@ -313,15 +317,20 @@ export const beaconLeave = internalMutation({
 export const cleanupOldPresence = internalMutation({
   args: {},
   returns: v.null(),
-  handler: async (ctx) => {
+  handler: async (ctx): Promise<null> => {
     const oneHourAgo = Date.now() - 60 * 60 * 1000; // 1 hour
     
     const oldPresence = await ctx.db
       .query("userPresence")
       .withIndex("by_last_seen", (q) => q.lt("lastSeen", oneHourAgo))
-      .take(200);
+      .take(CLEANUP_BATCH_SIZE);
 
     await Promise.all(oldPresence.map((presence) => ctx.db.delete(presence._id)));
+
+    // Bounded batch: keep draining a backlog instead of waiting for the next cron tick.
+    if (oldPresence.length === CLEANUP_BATCH_SIZE) {
+      await ctx.scheduler.runAfter(0, internal.presence.cleanupOldPresence, {});
+    }
 
     return null;
   },
@@ -333,15 +342,20 @@ export const cleanupOldPresence = internalMutation({
 export const cleanupOldPresenceInternal = internalMutation({
   args: {},
   returns: v.null(),
-  handler: async (ctx) => {
+  handler: async (ctx): Promise<null> => {
     const oneHourAgo = Date.now() - 60 * 60 * 1000; // 1 hour
     
     const oldPresence = await ctx.db
       .query("userPresence")
       .withIndex("by_last_seen", (q) => q.lt("lastSeen", oneHourAgo))
-      .take(200);
+      .take(CLEANUP_BATCH_SIZE);
 
     await Promise.all(oldPresence.map((presence) => ctx.db.delete(presence._id)));
+
+    // Bounded batch: keep draining a backlog instead of waiting for the next cron tick.
+    if (oldPresence.length === CLEANUP_BATCH_SIZE) {
+      await ctx.scheduler.runAfter(0, internal.presence.cleanupOldPresenceInternal, {});
+    }
 
     return null;
   },

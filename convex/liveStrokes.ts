@@ -1,6 +1,10 @@
 import { mutation, query, internalMutation } from "./_generated/server";
 import { v } from "convex/values";
+import { internal } from "./_generated/api";
 import { assertCanModifySession, canReadSession } from "./sessionAuth";
+
+/** Max rows a cleanup run deletes before rescheduling itself. */
+const CLEANUP_BATCH_SIZE = 200;
 
 /**
  * Update or create a live stroke for a user
@@ -212,17 +216,22 @@ export const clearLiveStroke = mutation({
 export const cleanupStaleLiveStrokes = internalMutation({
   args: {},
   returns: v.null(),
-  handler: async (ctx) => {
+  handler: async (ctx): Promise<null> => {
     const thirtySecondsAgo = Date.now() - 30 * 1000; // 30 seconds
     
     const staleLiveStrokes = await ctx.db
       .query("liveStrokes")
       .withIndex("by_last_updated", (q) => q.lt("lastUpdated", thirtySecondsAgo))
-      .take(200);
+      .take(CLEANUP_BATCH_SIZE);
 
     await Promise.all(
       staleLiveStrokes.map((liveStroke) => ctx.db.delete(liveStroke._id))
     );
+
+    // Bounded batch: keep draining a backlog instead of waiting for the next cron tick.
+    if (staleLiveStrokes.length === CLEANUP_BATCH_SIZE) {
+      await ctx.scheduler.runAfter(0, internal.liveStrokes.cleanupStaleLiveStrokes, {});
+    }
 
     return null;
   },

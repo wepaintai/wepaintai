@@ -18,6 +18,13 @@ interface UseThumbnailGeneratorOptions {
   contentKey?: string
 }
 
+/**
+ * Upper bound on how long an unchanged contentKey may suppress capture. The key can't
+ * see asynchronous rendering (e.g. an image finishing its load after a capture), so
+ * idle ticks still rasterize occasionally to pick that up.
+ */
+const MAX_KEY_SKIP_MS = 5 * 60 * 1000
+
 async function isAllWhiteThumbnail(dataUrl: string): Promise<boolean> {
   const image = new Image()
   await new Promise<void>((resolve, reject) => {
@@ -53,6 +60,7 @@ export function useThumbnailGenerator({
   const updateThumbnail = useMutation(api.paintingSessions.updateSessionThumbnail)
   const lastThumbnailRef = useRef('')
   const lastCapturedContentKeyRef = useRef<string | undefined>(undefined)
+  const lastCapturedAtRef = useRef(0)
   const contentKeyRef = useRef<string | undefined>(contentKey)
   const inFlightRef = useRef<Promise<void> | null>(null)
   const pendingSkipBlankRef = useRef<boolean | null>(null)
@@ -66,6 +74,7 @@ export function useThumbnailGenerator({
     activeSessionRef.current = sessionId
     lastThumbnailRef.current = ''
     lastCapturedContentKeyRef.current = undefined
+    lastCapturedAtRef.current = 0
     inFlightRef.current = null
     pendingSkipBlankRef.current = null
   }, [sessionId])
@@ -76,7 +85,8 @@ export function useThumbnailGenerator({
       if (
         !force &&
         contentKeyRef.current !== undefined &&
-        contentKeyRef.current === lastCapturedContentKeyRef.current
+        contentKeyRef.current === lastCapturedContentKeyRef.current &&
+        Date.now() - lastCapturedAtRef.current < MAX_KEY_SKIP_MS
       ) {
         return
       }
@@ -112,12 +122,14 @@ export function useThumbnailGenerator({
                   if (activeSessionRef.current === targetSessionId) {
                     lastThumbnailRef.current = capture.dataUrl
                     lastCapturedContentKeyRef.current = capturedKey
+                    lastCapturedAtRef.current = Date.now()
                   }
-                } else if (activeSessionRef.current === targetSessionId) {
-                  lastCapturedContentKeyRef.current = capturedKey
                 }
-              } else if (activeSessionRef.current === targetSessionId) {
+                // A blank capture is not cached against the key: images may still be
+                // loading, so the next tick must rasterize again.
+              } else if (capture && activeSessionRef.current === targetSessionId) {
                 lastCapturedContentKeyRef.current = capturedKey
+                lastCapturedAtRef.current = Date.now()
               }
             } catch (error) {
               console.error('[ThumbnailGenerator] Error generating thumbnail:', error)

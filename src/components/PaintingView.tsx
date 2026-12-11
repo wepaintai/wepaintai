@@ -314,10 +314,20 @@ export function PaintingView() {
   const connectionStatus = useConnectionStatus()
 
   // Fingerprint rendered canvas content so idle 30s thumbnail ticks skip stage capture
-  const thumbnailContentKey = useMemo(
-    () => `${rawStrokes.length}:${layers.length}:${session?.lastModified ?? 0}`,
-    [rawStrokes.length, layers.length, session?.lastModified],
-  )
+  // Layer/image mutations (move, scale, rotate, opacity, visibility, reorder) don't bump
+  // session.lastModified, so their rendered state is part of the fingerprint.
+  const thumbnailContentKey = useMemo(() => {
+    const layerKey = layers
+      .map((l) => `${l.id}/${l.visible ? 1 : 0}/${l.opacity}/${l.order}`)
+      .join(',')
+    const imageKey = [...uploadedImages, ...aiImages]
+      .map(
+        (img) =>
+          `${img._id}/${img.url ?? ''}/${img.x}/${img.y}/${img.scale}/${img.scaleX ?? ''}/${img.scaleY ?? ''}/${img.rotation}/${img.opacity}`,
+      )
+      .join(',')
+    return `${rawStrokes.length}:${session?.lastModified ?? 0}|${layerKey}|${imageKey}`
+  }, [rawStrokes.length, session?.lastModified, layers, uploadedImages, aiImages])
 
   // Thumbnail generation (editors only — avoid unauthorized mutation spam in view-only mode)
   const { generateNow: generateThumbnail } = useThumbnailGenerator({
