@@ -262,33 +262,38 @@ export const getSessionGenerations = query({
     // deleted, or that expired unplaced, were freed and drop out. The URL is
     // always derived from the blob (this also covers legacy rows that have
     // generatedImageId but no resultImageUrl).
+    // Query only completed generations via composite index so failed/moderated
+    // rows don't waste read quota or crowd out usable results.
     const generations = await ctx.db
       .query("aiGenerations")
-      .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
+      .withIndex("by_session_status", (q) =>
+        q.eq("sessionId", args.sessionId).eq("status", "completed")
+      )
       .order("desc")
-      .take(50);
-    const results = [];
-    for (const g of generations) {
-      if (results.length >= 10) break;
-      if (g.status !== "completed") continue;
-      let storageId = g.generatedImageId;
-      if (!storageId && g.placedImageId) {
-        const layer = await ctx.db.get(g.placedImageId);
-        if (layer && layer.sessionId === args.sessionId) storageId = layer.storageId;
-      }
-      if (!storageId) continue;
-      const url = await ctx.storage.getUrl(storageId);
-      if (!url) continue;
-      results.push({
-        _id: g._id,
-        prompt: g.prompt,
-        resultImageUrl: url,
-        // The blob to hand to addAIGeneratedImage when re-placing this result
-        generatedImageId: storageId,
-        provider: g.provider,
-        createdAt: g.createdAt,
-      });
-    }
-    return results;
+      .take(25);
+    const resolved = await Promise.all(
+      generations.map(async (g) => {
+        let storageId = g.generatedImageId;
+        if (!storageId && g.placedImageId) {
+          const layer = await ctx.db.get(g.placedImageId);
+          if (layer && layer.sessionId === args.sessionId) storageId = layer.storageId;
+        }
+        if (!storageId) return null;
+        const url = await ctx.storage.getUrl(storageId);
+        if (!url) return null;
+        return {
+          _id: g._id,
+          prompt: g.prompt,
+          resultImageUrl: url,
+          // The blob to hand to addAIGeneratedImage when re-placing this result
+          generatedImageId: storageId,
+          provider: g.provider,
+          createdAt: g.createdAt,
+        };
+      })
+    );
+    return resolved
+      .filter((r): r is NonNullable<typeof r> => r !== null)
+      .slice(0, 10);
   },
 });

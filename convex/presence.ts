@@ -115,7 +115,7 @@ export const updatePresence = mutation({
     if (existingPresence) {
       const leaveToken = existingPresence.leaveToken ?? generateLeaveToken();
       // If an identical update arrived within a short window, skip writing to reduce conflicts
-      const recentlyUpdated = now - (existingPresence.lastSeen || 0) < 200;
+      const recentlyUpdated = now - (existingPresence.lastSeen || 0) < 5000;
       const noChange =
         existingPresence.cursorX === args.cursorX &&
         existingPresence.cursorY === args.cursorY &&
@@ -196,8 +196,9 @@ export const getSessionPresence = query({
 
     const rows = await ctx.db
       .query("userPresence")
-      .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
-      .filter((q) => q.gt(q.field("lastSeen"), fiveMinutesAgo))
+      .withIndex("by_session_last_seen", (q) =>
+        q.eq("sessionId", args.sessionId).gt("lastSeen", fiveMinutesAgo)
+      )
       .collect();
     return rows.map((p) => ({
       _id: p._id,
@@ -317,12 +318,10 @@ export const cleanupOldPresence = internalMutation({
     
     const oldPresence = await ctx.db
       .query("userPresence")
-      .filter((q) => q.lt(q.field("lastSeen"), oneHourAgo))
-      .collect();
+      .withIndex("by_last_seen", (q) => q.lt("lastSeen", oneHourAgo))
+      .take(200);
 
-    for (const presence of oldPresence) {
-      await ctx.db.delete(presence._id);
-    }
+    await Promise.all(oldPresence.map((presence) => ctx.db.delete(presence._id)));
 
     return null;
   },
@@ -339,12 +338,10 @@ export const cleanupOldPresenceInternal = internalMutation({
     
     const oldPresence = await ctx.db
       .query("userPresence")
-      .filter((q) => q.lt(q.field("lastSeen"), oneHourAgo))
-      .collect();
+      .withIndex("by_last_seen", (q) => q.lt("lastSeen", oneHourAgo))
+      .take(200);
 
-    for (const presence of oldPresence) {
-      await ctx.db.delete(presence._id);
-    }
+    await Promise.all(oldPresence.map((presence) => ctx.db.delete(presence._id)));
 
     return null;
   },

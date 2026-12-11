@@ -108,10 +108,8 @@ export const clearUserPrompts = mutation({
       .withIndex("by_user", (q) => q.eq("userId", user._id))
       .collect();
 
-    // Delete them all
-    for (const prompt of prompts) {
-      await ctx.db.delete(prompt._id);
-    }
+    // Delete them all in parallel
+    await Promise.all(prompts.map((prompt) => ctx.db.delete(prompt._id)));
 
     return { deleted: prompts.length };
   },

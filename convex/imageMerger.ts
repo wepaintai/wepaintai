@@ -28,34 +28,29 @@ export const getLayerImageUrl = internalQuery({
     if (!(await canReadSession(ctx, session, args.guestKey, args.editKey))) {
       return null;
     }
-    // First check if it's an AI-generated image
-    const aiImage = await ctx.db
-      .query("aiGeneratedImages")
-      .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
-      .filter((q) => q.eq(q.field("_id"), args.layerId))
-      .first();
-      
-    if (aiImage) {
-      // Prefer a fresh URL from the backing blob; legacy layers only have a URL
-      const url = aiImage.storageId
-        ? (await ctx.storage.getUrl(aiImage.storageId)) ?? aiImage.imageUrl
-        : aiImage.imageUrl;
-      return { url, type: "ai-generated" };
+    // Direct O(1) lookup by normalized ID instead of scanning session images
+    const aiImageId = ctx.db.normalizeId("aiGeneratedImages", args.layerId);
+    if (aiImageId) {
+      const aiImage = await ctx.db.get(aiImageId);
+      if (aiImage && aiImage.sessionId === args.sessionId) {
+        // Prefer a fresh URL from the backing blob; legacy layers only have a URL
+        const url = aiImage.storageId
+          ? (await ctx.storage.getUrl(aiImage.storageId)) ?? aiImage.imageUrl
+          : aiImage.imageUrl;
+        return { url, type: "ai-generated" };
+      }
     }
-    
-    // Check if it's a regular uploaded image
-    const uploadedImage = await ctx.db
-      .query("uploadedImages")
-      .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
-      .filter((q) => q.eq(q.field("_id"), args.layerId))
-      .first();
-      
-    if (uploadedImage) {
-      // Get the storage URL for uploaded images
-      const url = await ctx.storage.getUrl(uploadedImage.storageId);
-      return { url, type: "uploaded" };
+
+    const uploadedImageId = ctx.db.normalizeId("uploadedImages", args.layerId);
+    if (uploadedImageId) {
+      const uploadedImage = await ctx.db.get(uploadedImageId);
+      if (uploadedImage && uploadedImage.sessionId === args.sessionId) {
+        // Get the storage URL for uploaded images
+        const url = await ctx.storage.getUrl(uploadedImage.storageId);
+        return { url, type: "uploaded" };
+      }
     }
-    
+
     // Layer not found
     return null;
   },
@@ -144,19 +139,28 @@ export const mergeImages = action({
       let controlImageUrl: string | undefined;
 
       try {
-        const firstLayerResult = await ctx.runQuery(internal.imageMerger.getLayerImageUrl, {
-          sessionId: args.sessionId,
-          layerId: args.firstLayerId,
-          guestKey: args.guestKey,
-          editKey: args.editKey,
-        });
-
-        const secondLayerResult = await ctx.runQuery(internal.imageMerger.getLayerImageUrl, {
-          sessionId: args.sessionId,
-          layerId: args.secondLayerId,
-          guestKey: args.guestKey,
-          editKey: args.editKey,
-        });
+        const [firstLayerResult, secondLayerResult, controlLayerResult] = await Promise.all([
+          ctx.runQuery(internal.imageMerger.getLayerImageUrl, {
+            sessionId: args.sessionId,
+            layerId: args.firstLayerId,
+            guestKey: args.guestKey,
+            editKey: args.editKey,
+          }),
+          ctx.runQuery(internal.imageMerger.getLayerImageUrl, {
+            sessionId: args.sessionId,
+            layerId: args.secondLayerId,
+            guestKey: args.guestKey,
+            editKey: args.editKey,
+          }),
+          args.controlLayerId
+            ? ctx.runQuery(internal.imageMerger.getLayerImageUrl, {
+                sessionId: args.sessionId,
+                layerId: args.controlLayerId,
+                guestKey: args.guestKey,
+                editKey: args.editKey,
+              })
+            : Promise.resolve(null),
+        ]);
 
         if (!firstLayerResult || !firstLayerResult.url) {
           throw new Error(`First layer ${args.firstLayerId} not found or has no URL`);
@@ -169,18 +173,8 @@ export const mergeImages = action({
         firstImageUrl = firstLayerResult.url;
         secondImageUrl = secondLayerResult.url;
 
-        // Get control image URL if provided
-        if (args.controlLayerId) {
-          const controlLayerResult = await ctx.runQuery(internal.imageMerger.getLayerImageUrl, {
-            sessionId: args.sessionId,
-            layerId: args.controlLayerId,
-            guestKey: args.guestKey,
-            editKey: args.editKey,
-          });
-
-          if (controlLayerResult && controlLayerResult.url) {
-            controlImageUrl = controlLayerResult.url;
-          }
+        if (controlLayerResult && controlLayerResult.url) {
+          controlImageUrl = controlLayerResult.url;
         }
       } catch (error) {
         console.error('[IMAGE-MERGE] Failed to get layer image URLs:', error);

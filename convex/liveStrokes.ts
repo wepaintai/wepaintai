@@ -136,8 +136,9 @@ export const getLiveStrokes = query({
     
     const rows = await ctx.db
       .query("liveStrokes")
-      .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
-      .filter((q) => q.gt(q.field("lastUpdated"), thirtySecondsAgo))
+      .withIndex("by_session_last_updated", (q) =>
+        q.eq("sessionId", args.sessionId).gt("lastUpdated", thirtySecondsAgo)
+      )
       .collect();
     // Never expose a guest's per-browser guestId: it keys their presence and
     // live stroke, so leaking it would let others impersonate them.
@@ -216,12 +217,12 @@ export const cleanupStaleLiveStrokes = internalMutation({
     
     const staleLiveStrokes = await ctx.db
       .query("liveStrokes")
-      .filter((q) => q.lt(q.field("lastUpdated"), thirtySecondsAgo))
-      .collect();
+      .withIndex("by_last_updated", (q) => q.lt("lastUpdated", thirtySecondsAgo))
+      .take(200);
 
-    for (const liveStroke of staleLiveStrokes) {
-      await ctx.db.delete(liveStroke._id);
-    }
+    await Promise.all(
+      staleLiveStrokes.map((liveStroke) => ctx.db.delete(liveStroke._id))
+    );
 
     return null;
   },
@@ -249,9 +250,9 @@ export const clearSessionLiveStrokes = mutation({
       .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
       .collect();
 
-    for (const liveStroke of liveStrokes) {
-      await ctx.db.delete(liveStroke._id);
-    }
+    await Promise.all(
+      liveStrokes.map((liveStroke) => ctx.db.delete(liveStroke._id))
+    );
 
     return null;
   },

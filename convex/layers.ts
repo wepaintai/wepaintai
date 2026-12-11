@@ -17,22 +17,21 @@ export const reorderLayer = mutation({
     if (!session) throw new Error("Session not found");
     await assertCanModifySession(ctx, session, args.guestKey, { editKey: args.editKey });
 
-    // Get all layers
-    const uploadedImages = await ctx.db
-      .query("uploadedImages")
-      .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
-      .collect();
-    
-    const aiImages = await ctx.db
-      .query("aiGeneratedImages")
-      .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
-      .collect();
-    
-    // Get all paint layers
-    const paintLayers = await ctx.db
-      .query("paintLayers")
-      .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
-      .collect();
+    // Get all layers in parallel
+    const [uploadedImages, aiImages, paintLayers] = await Promise.all([
+      ctx.db
+        .query("uploadedImages")
+        .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
+        .collect(),
+      ctx.db
+        .query("aiGeneratedImages")
+        .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
+        .collect(),
+      ctx.db
+        .query("paintLayers")
+        .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
+        .collect(),
+    ]);
     
     // Get current paint layer order (for backward compatibility)
     const currentPaintOrder = session.paintLayerOrder ?? 0;

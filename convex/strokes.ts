@@ -50,12 +50,14 @@ async function topLiveStroke(ctx: QueryCtx, sessionId: Id<"paintingSessions">) {
 
 /** Next order slot: above the counter and every live or soft-deleted stroke. */
 async function nextStrokeOrder(ctx: QueryCtx, session: Doc<"paintingSessions">) {
-  const topLive = await topLiveStroke(ctx, session._id);
-  const topDeleted = await ctx.db
-    .query("deletedStrokes")
-    .withIndex("by_session_stroke", (q) => q.eq("sessionId", session._id))
-    .order("desc")
-    .first();
+  const [topLive, topDeleted] = await Promise.all([
+    topLiveStroke(ctx, session._id),
+    ctx.db
+      .query("deletedStrokes")
+      .withIndex("by_session_stroke", (q) => q.eq("sessionId", session._id))
+      .order("desc")
+      .first(),
+  ]);
   const clearMax = getClearHistory(session).reduce((max, c) => Math.max(max, c.order), 0);
   return (
     Math.max(
@@ -116,10 +118,14 @@ async function moveLiveStrokesToBatch(
     .withIndex("by_session", (q) => q.eq("sessionId", sessionId))
     .collect();
   const deletedAt = Date.now();
-  for (const s of strokes) {
-    await ctx.db.insert("deletedStrokes", { ...strokeFields(s), deletedAt, clearBatchId: batchId });
-    await ctx.db.delete(s._id);
-  }
+  await Promise.all(
+    strokes.map((s) =>
+      Promise.all([
+        ctx.db.insert("deletedStrokes", { ...strokeFields(s), deletedAt, clearBatchId: batchId }),
+        ctx.db.delete(s._id),
+      ])
+    )
+  );
   return strokes.length;
 }
 
@@ -407,10 +413,14 @@ export const removeLastStroke = mutation({
           q.eq("sessionId", args.sessionId).eq("clearBatchId", lastClear.batchId)
         )
         .collect();
-      for (const s of batch) {
-        await ctx.db.insert("strokes", strokeFields(s));
-        await ctx.db.delete(s._id);
-      }
+      await Promise.all(
+        batch.map((s) =>
+          Promise.all([
+            ctx.db.insert("strokes", strokeFields(s)),
+            ctx.db.delete(s._id),
+          ])
+        )
+      );
       entry = { kind: "clear", ref: lastClear.batchId, order: lastClear.order };
       remainingClears = clears.slice(0, -1);
     } else if (top) {
@@ -531,22 +541,24 @@ export const discardHistoryEntries = internalMutation({
       ...getRedoStack(session).map((e) => `${e.kind}:${e.ref}`),
       ...getClearHistory(session).map((c) => `clear:${c.batchId}`),
     ]);
-    for (const entry of args.entries) {
-      if (reachable.has(`${entry.kind}:${entry.ref}`)) continue;
-      if (entry.kind === "stroke") {
-        const id = ctx.db.normalizeId("deletedStrokes", entry.ref);
-        const row = id ? await ctx.db.get(id) : null;
-        if (row && row.sessionId === args.sessionId) await ctx.db.delete(row._id);
-      } else {
-        const rows = await ctx.db
-          .query("deletedStrokes")
-          .withIndex("by_session_clear_batch", (q) =>
-            q.eq("sessionId", args.sessionId).eq("clearBatchId", entry.ref)
-          )
-          .collect();
-        for (const row of rows) await ctx.db.delete(row._id);
-      }
-    }
+    await Promise.all(
+      args.entries.map(async (entry) => {
+        if (reachable.has(`${entry.kind}:${entry.ref}`)) return;
+        if (entry.kind === "stroke") {
+          const id = ctx.db.normalizeId("deletedStrokes", entry.ref);
+          const row = id ? await ctx.db.get(id) : null;
+          if (row && row.sessionId === args.sessionId) await ctx.db.delete(row._id);
+        } else {
+          const rows = await ctx.db
+            .query("deletedStrokes")
+            .withIndex("by_session_clear_batch", (q) =>
+              q.eq("sessionId", args.sessionId).eq("clearBatchId", entry.ref)
+            )
+            .collect();
+          await Promise.all(rows.map((row) => ctx.db.delete(row._id)));
+        }
+      })
+    );
     return null;
   },
 });

@@ -37,29 +37,31 @@ export const createPaintLayer = mutation({
     await assertCanModifySession(ctx, session, args.guestKey, { editKey: args.editKey });
 
     // Get the highest layer order across ALL layer types (paint, uploaded, AI)
-    // so the new layer lands on top of images too, not just other paint layers
-    const existingLayers = await ctx.db
-      .query("paintLayers")
-      .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
-      .collect();
-    const uploadedImages = await ctx.db
-      .query("uploadedImages")
-      .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
-      .collect();
-    const aiImages = await ctx.db
-      .query("aiGeneratedImages")
-      .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
-      .collect();
+    // using O(1) index peeks in parallel
+    const [topPaint, topUploaded, topAI] = await Promise.all([
+      ctx.db
+        .query("paintLayers")
+        .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
+        .order("desc")
+        .first(),
+      ctx.db
+        .query("uploadedImages")
+        .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
+        .order("desc")
+        .first(),
+      ctx.db
+        .query("aiGeneratedImages")
+        .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
+        .order("desc")
+        .first(),
+    ]);
 
-    let maxOrder = existingLayers.reduce((max, layer) =>
-      Math.max(max, layer.layerOrder), -1
+    const maxOrder = Math.max(
+      -1,
+      topPaint?.layerOrder ?? -1,
+      topUploaded?.layerOrder ?? -1,
+      topAI?.layerOrder ?? -1,
     );
-    uploadedImages.forEach(img => {
-      maxOrder = Math.max(maxOrder, img.layerOrder);
-    });
-    aiImages.forEach(img => {
-      maxOrder = Math.max(maxOrder, img.layerOrder);
-    });
     
     // Create the new paint layer
     const layerId = await ctx.db.insert("paintLayers", {
@@ -194,7 +196,7 @@ export const deletePaintLayer = mutation({
       throw new Error("Cannot delete the last paint layer");
     }
     
-    // Delete all strokes associated with this layer
+    // Delete all strokes associated with this layer in parallel
     const strokes = await ctx.db
       .query("strokes")
       .withIndex("by_layer", (q) => 
@@ -202,28 +204,22 @@ export const deletePaintLayer = mutation({
       )
       .collect();
     
-    for (const stroke of strokes) {
-      await ctx.db.delete(stroke._id);
-    }
+    await Promise.all([
+      ...strokes.map((stroke) => ctx.db.delete(stroke._id)),
+      ctx.db.delete(args.layerId),
+    ]);
     
-    // Delete the layer
-    await ctx.db.delete(args.layerId);
-    
-    // Reorder remaining layers to fill the gap
-    const remainingLayers = await ctx.db
-      .query("paintLayers")
-      .withIndex("by_session", (q) => q.eq("sessionId", layer.sessionId))
-      .collect();
-    
-    const sortedLayers = remainingLayers
+    // Reorder remaining layers to fill the gap (already fetched above)
+    const sortedLayers = allPaintLayers
+      .filter((l) => l._id !== args.layerId)
       .sort((a, b) => a.layerOrder - b.layerOrder);
     
-    // Update layer orders to be sequential
-    for (let i = 0; i < sortedLayers.length; i++) {
-      if (sortedLayers[i].layerOrder !== i) {
-        await ctx.db.patch(sortedLayers[i]._id, { layerOrder: i });
-      }
-    }
+    // Update layer orders to be sequential in parallel
+    await Promise.all(
+      sortedLayers.map((l, i) =>
+        l.layerOrder !== i ? ctx.db.patch(l._id, { layerOrder: i }) : Promise.resolve()
+      )
+    );
   },
 });
 
@@ -265,12 +261,12 @@ export const reorderPaintLayer = mutation({
     // Insert at new position
     allLayers.splice(args.newOrder, 0, movedLayer);
     
-    // Update all layer orders
-    for (let i = 0; i < allLayers.length; i++) {
-      if (allLayers[i].layerOrder !== i) {
-        await ctx.db.patch(allLayers[i]._id, { layerOrder: i });
-      }
-    }
+    // Update all layer orders in parallel
+    await Promise.all(
+      allLayers.map((l, i) =>
+        l.layerOrder !== i ? ctx.db.patch(l._id, { layerOrder: i }) : Promise.resolve()
+      )
+    );
   },
 });
 
@@ -312,13 +308,13 @@ export const mergePaintLayers = mutation({
       )
       .collect();
     
-    // Update all source strokes to point to target layer
-    for (const stroke of sourceStrokes) {
-      await ctx.db.patch(stroke._id, { layerId: args.targetLayerId });
-    }
-    
-    // Delete the source layer
-    await ctx.db.delete(args.sourceLayerId);
+    // Update all source strokes to point to target layer & delete source layer in parallel
+    await Promise.all([
+      ...sourceStrokes.map((stroke) =>
+        ctx.db.patch(stroke._id, { layerId: args.targetLayerId })
+      ),
+      ctx.db.delete(args.sourceLayerId),
+    ]);
     
     // Reorder remaining layers
     const remainingLayers = await ctx.db
@@ -329,12 +325,12 @@ export const mergePaintLayers = mutation({
     const sortedLayers = remainingLayers
       .sort((a, b) => a.layerOrder - b.layerOrder);
     
-    // Update layer orders to be sequential
-    for (let i = 0; i < sortedLayers.length; i++) {
-      if (sortedLayers[i].layerOrder !== i) {
-        await ctx.db.patch(sortedLayers[i]._id, { layerOrder: i });
-      }
-    }
+    // Update layer orders to be sequential in parallel
+    await Promise.all(
+      sortedLayers.map((l, i) =>
+        l.layerOrder !== i ? ctx.db.patch(l._id, { layerOrder: i }) : Promise.resolve()
+      )
+    );
   },
 });
 
