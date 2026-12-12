@@ -8,6 +8,7 @@ import { SyncStatusBanner } from './SyncStatusBanner'
 import { discardPendingStrokes } from '../lib/syncStatus'
 import { buildExportFilename } from '../utils/exportFilename'
 import { TokenDisplay } from './TokenDisplay'
+import { useCheckoutReturn } from '../hooks/useCheckoutReturn'
 import { useConnectionStatus } from '../hooks/useConnectionStatus'
 import { shouldShowAdminFeatures } from '../utils/environment'
 import { isIOS } from '../utils/device'
@@ -191,7 +192,7 @@ const DEFAULT_BRUSH_SETTINGS: BrushSettings = {
 }
 
 export function PaintingView() {
-  const { isSignedIn, isLoaded } = useAuthState()
+  const { isSignedIn, isLoaded, userId } = useAuthState()
   const authDisabled = import.meta.env.VITE_AUTH_DISABLED === 'true'
   const effectiveIsSignedIn = authDisabled || isSignedIn
   const canvasRef = useRef<CanvasRef | null>(null)
@@ -377,19 +378,22 @@ export function PaintingView() {
     return () => window.removeEventListener('hashchange', captureFromUrl)
   }, [sessionId])
 
+  const authReady = authDisabled || isLoaded
+  const checkoutSessionId = useCheckoutReturn(sessionId, userId, authReady)
+
   // Create a new session or join existing one on mount
   // Wait until auth state is loaded (unless auth is disabled)
   useEffect(() => {
     const initSession = async () => {
       try {
-        // Check if there's a session ID in the URL
+        // Explicit links take precedence over an authorized checkout return.
         const urlParams = new URLSearchParams(window.location.search)
-        const existingSessionId = urlParams.get('session') as Id<"paintingSessions"> | null
+        const urlSessionId = urlParams.get('session') as Id<"paintingSessions"> | null
+        const existingSessionId = urlSessionId || checkoutSessionId
         
         if (existingSessionId) {
           consumeEditKeyFromWindowUrl(existingSessionId)
-          // Use session from URL; it's recorded as the guest's current session
-          // only once access is confirmed (see effect below)
+          // Record this as a guest session only once access is confirmed below.
           setSessionId(existingSessionId)
           return
         }
@@ -432,11 +436,10 @@ export function PaintingView() {
     }
     
     // Only run if we don't have a session yet and auth is ready
-    const authReady = authDisabled || isLoaded
-    if (sessionId === null && authReady) {
+    if (sessionId === null && authReady && checkoutSessionId !== undefined) {
       initSession()
     }
-  }, [createNewSession, sessionId, effectiveIsSignedIn, isSignedIn, isLoaded, authDisabled])
+  }, [createNewSession, sessionId, effectiveIsSignedIn, isSignedIn, authReady, checkoutSessionId])
 
   // Whether the page was opened with ?session=. Unknown (null) on the server
   // and during hydration so both render the same neutral placeholder.

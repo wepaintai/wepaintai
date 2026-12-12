@@ -149,6 +149,7 @@ export const markPurchaseFailed = internalMutation({
   args: {
     checkoutId: v.string(),
     reason: purchaseFailureReasonValidator,
+    paidSignalAt: v.optional(v.number()),
   },
   handler: async (ctx, args) => {
     const purchase = await ctx.db
@@ -160,12 +161,15 @@ export const markPurchaseFailed = internalMutation({
       return { updated: false as const, status: null }
     }
 
-    if (purchase.status !== 'pending') {
+    // A late failure event or a lookup started before order.paid must not
+    // cancel its verification. Only a matching timeout or rejection can.
+    if (purchase.status !== 'pending' || purchase.paidSignalAt !== args.paidSignalAt) {
       return { updated: false as const, status: purchase.status }
     }
 
     await ctx.db.patch(purchase._id, {
       status: 'failed',
+      nextCheckAt: undefined,
       failureReason: args.reason,
       failedAt: Date.now(),
     })
@@ -254,13 +258,15 @@ export const validateAndCompletePurchase = internalMutation({
         )
         .first())
 
+    const completion = {
+      status: 'completed' as const,
+      completedAt: Date.now(),
+      nextCheckAt: undefined,
+      failureReason: undefined,
+      failedAt: undefined,
+    }
     if (existingTransaction) {
-      await ctx.db.patch(purchase._id, {
-        status: 'completed',
-        completedAt: Date.now(),
-        failureReason: undefined,
-        failedAt: undefined,
-      })
+      await ctx.db.patch(purchase._id, completion)
       return { outcome: 'duplicate' as const }
     }
 
@@ -290,12 +296,7 @@ export const validateAndCompletePurchase = internalMutation({
       },
       createdAt: Date.now(),
     })
-    await ctx.db.patch(purchase._id, {
-      status: 'completed',
-      completedAt: Date.now(),
-      failureReason: undefined,
-      failedAt: undefined,
-    })
+    await ctx.db.patch(purchase._id, completion)
 
     return { outcome: 'credited' as const, newBalance }
   },

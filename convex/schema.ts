@@ -370,6 +370,10 @@ const schema = defineSchema({
     status: v.union(v.literal("pending"), v.literal("completed"), v.literal("failed")),
     createdAt: v.number(),
     completedAt: v.optional(v.number()),
+    // Unchecked rows (including legacy purchases) are due based on createdAt.
+    nextCheckAt: v.optional(v.number()),
+    // First verified order.paid delivery starts a separate, bounded retry window.
+    paidSignalAt: v.optional(v.number()),
     // Why a purchase left `pending` without completing. `failed` is not
     // terminal: a later validated `succeeded` checkout still completes it.
     failureReason: v.optional(
@@ -383,8 +387,7 @@ const schema = defineSchema({
     failedAt: v.optional(v.number()),
   }).index("by_user", ["userId"])
     .index("by_checkout", ["checkoutId"])
-    // Reconciliation scans stale `pending` purchases oldest-first.
-    .index("by_status_created", ["status", "createdAt"]),
+    .index("by_status_next_check_created", ["status", "nextCheckAt", "createdAt"]),
 
   // User-level AI prompts history
   userPrompts: defineTable({

@@ -525,6 +525,99 @@ describe('PaintingView (real editor tree) wires PaintingEditorContext per role',
     vi.useRealTimers()
   })
 
+  describe('token checkout returns', () => {
+    const storageKey = 'wepaint_checkout_return_v1'
+    const success = '/?purchase=success&checkout_id=checkout-50'
+    const cancelled = '/?purchase=cancelled'
+    const saved = () => ({
+      sessionId: SESSION_ID,
+      checkoutId: 'checkout-50',
+      userId: 'auth_1',
+      savedAt: Date.now(),
+    })
+
+    test.each([
+      ['user-owner', success],
+      ['collaborator', cancelled],
+    ] as const)('restores the initiating %s session on %s', async (role, url) => {
+      seedSession(role)
+      // Stay on the same document. No provider navigation or network calls.
+      const checkout = vi.fn(async () => ({ checkoutId: 'checkout-50', checkoutUrl: '#mock' }))
+      actionMockMap.set(fnKey(api.polar.createCheckout), checkout)
+      const fragment = role === 'collaborator' ? `#edit=${EDIT_KEY}` : ''
+      await mountPaintingView(`/?session=${SESSION_ID}&other=unrelated${fragment}`)
+      await click(document.querySelector('[data-token-buy-more]')!)
+      const purchase = Array.from(document.querySelectorAll('button')).find(
+        (el) => el.textContent?.trim() === 'Purchase'
+      )
+      await click(purchase!)
+      expect(checkout).toHaveBeenCalledExactlyOnceWith({ packageKey: '125_tokens' })
+      expect(JSON.parse(window.sessionStorage.getItem(storageKey)!)).toEqual(saved())
+      expect(window.localStorage.getItem(storageKey)).toBeNull()
+      await unmountPaintingView()
+      queryCalls.length = 0
+
+      await mountPaintingView(`${url}&keep=1`)
+      expectOneSubscriptionPerSessionQuery()
+      expect(mutationArgs(api.paintingSessions.createSession)).toHaveLength(0)
+      expect(window.sessionStorage.getItem(storageKey)).toBeNull()
+      expect(window.location.search).toBe(`?keep=1&session=${SESSION_ID}`)
+      expect(window.location.href).not.toContain(EDIT_KEY)
+      expect(liveManagers()).toHaveLength(1)
+      expect(checkout).toHaveBeenCalledTimes(1)
+    })
+
+    test.each(['unauthorized', 'not_found'])(
+      'waits for access and never opens a painting that is %s',
+      async (status) => {
+        seedSession('user-owner')
+        window.sessionStorage.setItem(storageKey, JSON.stringify(saved()))
+        const getSession = fnKey(api.paintingSessions.getSession)
+        queryResponseMap.set(getSession, undefined)
+        await mountPaintingView(success)
+        expect(mutationArgs(api.paintingSessions.createSession)).toHaveLength(0)
+        expect(window.location.search).not.toContain(SESSION_ID)
+        expect(activeSubscriptions.get(getSession)).toBe(1)
+
+        queryResponseMap.set(getSession, { status })
+        await act(async () => {
+          root!.render(
+            React.createElement(React.StrictMode, null, React.createElement(PaintingView))
+          )
+        })
+        await flush()
+        expect(window.sessionStorage.getItem(storageKey)).toBeNull()
+        expect(window.location.search).not.toContain(SESSION_ID)
+        expect(sessionScopedCalls().every((call) => call.name === getSession)).toBe(true)
+        expect(mutationArgs(api.paintingSessions.createSession)).toHaveLength(1)
+      }
+    )
+
+    test.each([
+      ['no purchase marker', '/', {}],
+      ['mismatched checkout', success, { checkoutId: 'other' }],
+      ['missing checkout ID', '/?purchase=success', {}],
+      ['different account', cancelled, { userId: 'other' }],
+      ['expired return', cancelled, { savedAt: 0 }],
+      ['URL in storage', cancelled, { sessionId: 'https://elsewhere.test/' }],
+    ] as const)('ignores %s', async (_reason, url, overrides) => {
+      seedSession('user-owner')
+      window.sessionStorage.setItem(storageKey, JSON.stringify({ ...saved(), ...overrides }))
+      await mountPaintingView(url)
+      expect(sessionScopedCalls()).toHaveLength(0)
+      expect(window.location.search).not.toContain(SESSION_ID)
+      expect(window.location.href).not.toContain('elsewhere')
+    })
+
+    test('an explicit session link takes precedence over the checkout return', async () => {
+      seedSession('user-owner')
+      window.sessionStorage.setItem(storageKey, JSON.stringify({ ...saved(), sessionId: 'other' }))
+      await mountPaintingView(`${cancelled}&session=${SESSION_ID}`)
+      expectOneSubscriptionPerSessionQuery()
+      expect(queryCalls.some((call) => call.args?.sessionId === 'other')).toBe(false)
+    })
+  })
+
   test('guest owner (guest key): one subscription per query, default layer ensured, every call carries guestKey', async () => {
     seedSession('guest-owner')
     setGuestKey(SESSION_ID, GUEST_KEY)
