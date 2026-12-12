@@ -205,6 +205,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  vi.useRealTimers()
   vi.unstubAllEnvs()
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
@@ -1194,8 +1195,12 @@ describe('Polar pending purchase reconciliation', () => {
     expect((await readPurchaseState(t, userId, 'checkout-open')).purchase?.status).toBe('pending')
     expect((await readPurchaseState(t, userId, 'checkout-fresh')).purchase?.status).toBe('pending')
 
-    // A second run only re-checks the still-open checkout; nothing is re-credited.
+    // Overlapping sweeps skip the reserved row. The next cron tick
+    // re-checks only the still-open checkout.
     fetchMock.mockClear()
+    await t.action(internal.polarReconcile.reconcilePendingPurchases, {})
+    expect(fetchMock).not.toHaveBeenCalled()
+    vi.setSystemTime(Date.now() + 15 * MINUTE)
     await t.action(internal.polarReconcile.reconcilePendingPurchases, {})
     expect(fetchMock).toHaveBeenCalledOnce()
     expect(checkoutIdFromUrl(fetchMock.mock.calls[0][0])).toBe('checkout-open')
@@ -1270,7 +1275,12 @@ describe('Polar pending purchase reconciliation', () => {
     await seedPendingPurchase(t, userId, 'checkout-a', 50 * MINUTE)
     await seedPendingPurchase(t, userId, 'checkout-b', 40 * MINUTE)
     vi.spyOn(console, 'error').mockImplementation(() => undefined)
-    const fetchMock = vi.fn(async () => new Response('unauthorized', { status: 401 }))
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const id = checkoutIdFromUrl(input)
+      return id === 'checkout-a'
+        ? new Response('unauthorized', { status: 401 })
+        : jsonResponse(polarCheckoutResponse(userId, { id }))
+    })
     vi.stubGlobal('fetch', fetchMock)
 
     await t.action(internal.polarReconcile.reconcilePendingPurchases, {})
@@ -1278,6 +1288,12 @@ describe('Polar pending purchase reconciliation', () => {
     expect(fetchMock).toHaveBeenCalledOnce()
     expect((await readPurchaseState(t, userId, 'checkout-a')).purchase?.status).toBe('pending')
     expect((await readPurchaseState(t, userId, 'checkout-b')).purchase?.status).toBe('pending')
+
+    // A persistent 401 for one checkout must not block every subsequent run.
+    vi.setSystemTime(Date.now() + 15 * MINUTE)
+    await t.action(internal.polarReconcile.reconcilePendingPurchases, {})
+    expect(checkoutIdFromUrl(fetchMock.mock.calls[1][0])).toBe('checkout-b')
+    expect((await readPurchaseState(t, userId, 'checkout-b')).purchase?.status).toBe('completed')
   })
 
   test('removes a succeeded checkout that fails validation from the pending queue', async () => {
@@ -1315,5 +1331,178 @@ describe('Polar pending purchase reconciliation', () => {
     const state = await readPurchaseState(t, userId)
     expect(state.purchase?.status).toBe('pending')
     expect(state.user?.tokens).toBe(3)
+  })
+})
+
+describe('payment recovery after a missed settlement', () => {
+  test.each(['open', 'confirmed', 'failed', 'expired', '404', '403', '502'])(
+    'pursues a paid retry after an earlier failure and %s lookup',
+    async (scenario) => {
+      const t = createTestBackend()
+      const userId = await seedUser(t, identity.subject, 'polar-test@example.com')
+      await seedPendingPurchase(t, userId, 'checkout-50', 65 * MINUTE)
+      vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const provider = vi.fn(async () => jsonResponse(polarCheckoutResponse(userId)))
+      provider.mockImplementationOnce(async () =>
+        Number(scenario)
+          ? new Response('lookup unavailable', { status: Number(scenario) })
+          : jsonResponse(polarCheckoutResponse(userId, { status: scenario }))
+      )
+      vi.stubGlobal('fetch', provider)
+
+      const failed = await deliverWebhook(t, checkoutUpdatedEvent(userId, { status: 'failed' }))
+      expect(failed.status).toBe(200)
+      expect((await readPurchaseState(t, userId)).purchase?.status).toBe('failed')
+      const paid = await deliverWebhook(t, orderPaidEvent(userId), { webhookId: 'paid-retry-2' })
+      expect(paid.status).toBe(scenario === '502' ? 503 : 200)
+      expect(provider).toHaveBeenCalledOnce()
+      expect((await readPurchaseState(t, userId)).transactions).toHaveLength(0)
+
+      // No further delivery is needed, even when Polar was asked to retry.
+      const sweep = await t.action(internal.polarReconcile.reconcilePendingPurchases, {})
+      expect(sweep).toMatchObject({ checked: 1, settled: 1 })
+      expect((await readPurchaseState(t, userId)).purchase?.status).toBe('completed')
+      await deliverWebhook(t, orderPaidEvent(userId), { webhookId: 'paid-retry-2' })
+      await deliverWebhook(t, checkoutUpdatedEvent(userId))
+      expect(provider).toHaveBeenCalledTimes(2)
+      const state = await readPurchaseState(t, userId)
+      expect(state.purchase?.nextCheckAt).toBeUndefined()
+      expect(state.user?.tokens).toBe(53)
+      expect(state.transactions).toHaveLength(1)
+    }
+  )
+
+  test('retains a fresh paid signal across missing configuration and a late failure', async () => {
+    const t = createTestBackend()
+    const userId = await seedUser(t, identity.subject, 'polar-test@example.com')
+    await seedPendingPurchase(t, userId, 'checkout-50', MINUTE)
+    vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const provider = vi.fn(async () => jsonResponse(polarCheckoutResponse(userId)))
+    vi.stubGlobal('fetch', provider)
+    vi.stubEnv('POLAR_API_KEY', undefined)
+    const paid = await deliverWebhook(t, orderPaidEvent(userId))
+    expect(paid.status).toBe(200)
+    expect(provider).not.toHaveBeenCalled()
+
+    await deliverWebhook(t, checkoutUpdatedEvent(userId, { status: 'expired' }))
+    // An older sweep can finish after the paid webhook.
+    const stale = await t.mutation(internal.polarWebhook.markPurchaseFailed, {
+      checkoutId: 'checkout-50',
+      reason: 'reconcile_timeout',
+    })
+    expect(stale.updated).toBe(false)
+    vi.stubEnv('POLAR_API_KEY', 'polar-api-key')
+    await t.action(internal.polarReconcile.reconcilePendingPurchases, {})
+    expect(provider).toHaveBeenCalledOnce()
+    const state = await readPurchaseState(t, userId)
+    expect(state.purchase?.status).toBe('completed')
+    expect(state.transactions).toHaveLength(1)
+  })
+
+  test('bounds retries from the first paid signal on an old checkout and alerts once', async () => {
+    const t = createTestBackend()
+    const userId = await seedUser(t, identity.subject, 'polar-test@example.com')
+    await seedPendingPurchase(t, userId, 'checkout-50', 48 * 60 * MINUTE)
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const provider = vi.fn(async () =>
+      jsonResponse(polarCheckoutResponse(userId, { status: 'open' }))
+    )
+    vi.stubGlobal('fetch', provider)
+    await deliverWebhook(t, checkoutUpdatedEvent(userId, { status: 'failed' }))
+    const start = Date.now()
+    vi.setSystemTime(start)
+    await deliverWebhook(t, orderPaidEvent(userId))
+    await t.action(internal.polarReconcile.reconcilePendingPurchases, {})
+    expect((await readPurchaseState(t, userId)).purchase?.status).toBe('pending')
+
+    vi.setSystemTime(start + 23 * 60 * MINUTE)
+    await deliverWebhook(t, orderPaidEvent(userId))
+    const pending = await readPurchaseState(t, userId)
+    expect(pending.purchase?.paidSignalAt).toBe(start)
+    vi.setSystemTime(start + 24 * 60 * MINUTE)
+    await t.action(internal.polarReconcile.reconcilePendingPurchases, {})
+    const expired = await readPurchaseState(t, userId)
+    expect(expired.purchase?.failureReason).toBe('reconcile_timeout')
+    expect(expired.purchase?.nextCheckAt).toBeUndefined()
+    expect(expired.transactions).toHaveLength(0)
+    vi.setSystemTime(Date.now() + 15 * MINUTE)
+    expect((await t.action(internal.polarReconcile.reconcilePendingPurchases, {})).checked).toBe(0)
+    expect(alertLines(error)).toHaveLength(1)
+
+    await deliverWebhook(t, checkoutUpdatedEvent(userId))
+    expect((await readPurchaseState(t, userId)).user?.tokens).toBe(53)
+  })
+
+  test('stops retrying and alerts if the grant transaction keeps failing', async () => {
+    const t = createTestBackend()
+    const userId = await seedUser(
+      t,
+      identity.subject,
+      'polar-test@example.com',
+      Number.MAX_SAFE_INTEGER
+    )
+    await seedPendingPurchase(t, userId, 'checkout-50', MINUTE)
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => jsonResponse(polarCheckoutResponse(userId)))
+    )
+    expect((await deliverWebhook(t, orderPaidEvent(userId))).status).toBe(500)
+    vi.setSystemTime(Date.now() + 25 * 60 * MINUTE)
+    await t.action(internal.polarReconcile.reconcilePendingPurchases, {})
+    const state = await readPurchaseState(t, userId)
+    expect(state.purchase?.failureReason).toBe('reconcile_timeout')
+    expect(state.transactions).toHaveLength(0)
+    expect(alertLines(error)).toHaveLength(1)
+  })
+
+  test('rejects a mismatched settlement during paid verification', async () => {
+    const t = createTestBackend()
+    const userId = await seedUser(t, identity.subject, 'polar-test@example.com')
+    await seedPendingPurchase(t, userId, 'checkout-50', MINUTE)
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const provider = vi.fn(async () =>
+      jsonResponse(polarCheckoutResponse(userId, { external_customer_id: 'different-user' }))
+    )
+    provider.mockImplementationOnce(async () =>
+      jsonResponse(polarCheckoutResponse(userId, { status: 'open' }))
+    )
+    vi.stubGlobal('fetch', provider)
+    await deliverWebhook(t, orderPaidEvent(userId))
+    await t.action(internal.polarReconcile.reconcilePendingPurchases, {})
+    const state = await readPurchaseState(t, userId)
+    expect(state.purchase?.failureReason).toBe('validation_rejected')
+    expect(state.purchase?.nextCheckAt).toBeUndefined()
+    expect(state.user?.tokens).toBe(3)
+    expect(state.transactions).toHaveLength(0)
+    expect(alertLines(error)).toHaveLength(1)
+  })
+
+  test('checks the next stale checkout when 25 older checkouts are still open', async () => {
+    const t = createTestBackend()
+    const userId = await seedUser(t, identity.subject, 'polar-test@example.com')
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    for (let i = 0; i < 25; i++) {
+      await seedPendingPurchase(t, userId, `open-${i}`, (100 + i) * MINUTE)
+    }
+    await seedPendingPurchase(t, userId, 'checkout-50', 65 * MINUTE)
+    const provider = vi.fn(async (input: string | URL | Request) => {
+      const id = checkoutIdFromUrl(input)
+      return jsonResponse(
+        polarCheckoutResponse(userId, { id, status: id === 'checkout-50' ? 'succeeded' : 'open' })
+      )
+    })
+    vi.stubGlobal('fetch', provider)
+    const first = await t.action(internal.polarReconcile.reconcilePendingPurchases, {})
+    expect(first).toMatchObject({ checked: 25, settled: 0 })
+    // The first batch is due again now. It must queue behind the untouched row.
+    vi.setSystemTime(Date.now() + 15 * MINUTE)
+    const second = await t.action(internal.polarReconcile.reconcilePendingPurchases, {})
+    expect(second).toMatchObject({ checked: 25, settled: 1 })
+    expect(checkoutIdFromUrl(provider.mock.calls[25][0])).toBe('checkout-50')
+    const state = await readPurchaseState(t, userId)
+    expect(state.purchase?.status).toBe('completed')
+    expect(state.transactions).toHaveLength(1)
   })
 })

@@ -1,16 +1,17 @@
 import { v } from 'convex/values'
 import { internal } from './_generated/api'
 import type { Doc } from './_generated/dataModel'
-import { type ActionCtx, internalAction, internalQuery } from './_generated/server'
+import { type ActionCtx, internalAction, internalMutation } from './_generated/server'
 
 // Purchases still `pending` this long after checkout creation are re-checked
 // against Polar, in case a webhook delivery was lost.
 export const RECONCILE_STALE_AFTER_MS = 30 * 60 * 1000
-// Pending purchases that still cannot be settled after this long are marked
-// `failed` (with an alert) so they stop blocking the oldest-first queue. A
-// later validated `succeeded` checkout still completes a `failed` purchase.
+// A signed paid signal gets its own window even if the checkout is old.
+// A later validated succeeded checkout can still complete a timed-out row.
 export const RECONCILE_GIVE_UP_AFTER_MS = 24 * 60 * 60 * 1000
 export const RECONCILE_BATCH_SIZE = 25
+// Leave room for clock jitter between 15-minute cron runs.
+const RECHECK_DELAY_MS = 10 * 60 * 1000
 const POLAR_FETCH_TIMEOUT_MS = 10_000
 
 export interface CheckoutSnapshot {
@@ -53,7 +54,9 @@ export async function settleCheckout(
         source,
       })
     }
-    return 'closed'
+    // A failure can race a paid signal or be stale at the provider. The
+    // mutation keeps that purchase pending until verification times out.
+    return result.status === 'pending' ? 'ignored' : 'closed'
   }
 
   // Only credit tokens once payment has settled (`succeeded`). Polar emits
@@ -184,7 +187,14 @@ async function fetchCheckout(
   }
 }
 
-type PurchaseSummary = Pick<Doc<'polarPurchases'>, 'checkoutId' | 'status' | 'createdAt'>
+type PurchaseSummary = Pick<
+  Doc<'polarPurchases'>,
+  'checkoutId' | 'status' | 'createdAt' | 'paidSignalAt'
+>
+
+function summarize({ checkoutId, status, createdAt, paidSignalAt }: PurchaseSummary) {
+  return { checkoutId, status, createdAt, paidSignalAt }
+}
 
 type ReconcileResult = 'settled' | 'pending' | 'retry' | 'unauthorized'
 
@@ -197,19 +207,19 @@ async function reconcilePurchase(
 ): Promise<ReconcileResult> {
   const checkoutId = purchase.checkoutId
   const pastGiveUp =
-    purchase.status === 'pending' && now - purchase.createdAt > RECONCILE_GIVE_UP_AFTER_MS
+    purchase.status === 'pending' &&
+    now - (purchase.paidSignalAt ?? purchase.createdAt) >= RECONCILE_GIVE_UP_AFTER_MS
 
-  const giveUp = async (reason: string) => {
-    polarAlert('Pending purchase could not be reconciled; marking failed', {
-      checkoutId,
-      reason,
-      source,
-    })
-    await ctx.runMutation(internal.polarWebhook.markPurchaseFailed, {
+  const giveUp = async (reason: string): Promise<ReconcileResult> => {
+    const result = await ctx.runMutation(internal.polarWebhook.markPurchaseFailed, {
       checkoutId,
       reason: 'reconcile_timeout',
+      paidSignalAt: purchase.paidSignalAt,
     })
-    return 'settled' as const
+    if (result.updated) {
+      polarAlert('Purchase verification timed out; marked failed', { checkoutId, reason, source })
+    }
+    return result.status === 'pending' ? 'pending' : 'settled'
   }
 
   const fetched = await fetchCheckout(config, checkoutId)
@@ -219,6 +229,7 @@ async function reconcilePurchase(
       reason: 'unauthorized',
       source,
     })
+    if (pastGiveUp) await giveUp('unauthorized')
     return 'unauthorized'
   }
   if (fetched.kind === 'not_found') {
@@ -232,15 +243,23 @@ async function reconcilePurchase(
     return pastGiveUp ? await giveUp('lookup_error') : 'retry'
   }
 
-  const outcome = await settleCheckout(ctx, fetched.checkout, source)
+  let outcome: SettlementOutcome
+  try {
+    outcome = await settleCheckout(ctx, fetched.checkout, source)
+  } catch (error) {
+    // A persistent write failure (e.g. missing account) also needs review.
+    if (pastGiveUp) return await giveUp('settlement_error')
+    throw error
+  }
   if (outcome === 'rejected') {
     // A succeeded checkout that fails validation will fail again on every run;
     // take it out of the pending queue (the alert was already logged).
-    await ctx.runMutation(internal.polarWebhook.markPurchaseFailed, {
+    const result = await ctx.runMutation(internal.polarWebhook.markPurchaseFailed, {
       checkoutId,
       reason: 'validation_rejected',
+      paidSignalAt: purchase.paidSignalAt,
     })
-    return 'settled'
+    return result.status === 'pending' ? 'pending' : 'settled'
   }
   if (outcome === 'ignored') {
     return pastGiveUp ? await giveUp(`status_${fetched.checkout.status}`) : 'pending'
@@ -248,42 +267,64 @@ async function reconcilePurchase(
   return 'settled'
 }
 
-export const listStalePendingPurchases = internalQuery({
-  args: {
-    createdBefore: v.number(),
-    limit: v.number(),
-  },
-  handler: async (ctx, args) => {
-    const limit = Math.max(1, Math.min(Math.floor(args.limit), 100))
-    const purchases = await ctx.db
+// Pick the earliest due time across first checks (including legacy rows)
+// and retries. Reserve just one row before its lookup. An aborted sweep or
+// rejected API key then leaves the other rows at the front of the queue.
+export const claimNextDuePurchase = internalMutation({
+  args: {},
+  handler: async (ctx) => {
+    const now = Date.now()
+    const unchecked = await ctx.db
       .query('polarPurchases')
-      .withIndex('by_status_created', (q) =>
-        q.eq('status', 'pending').lt('createdAt', args.createdBefore)
+      .withIndex('by_status_next_check_created', (q) =>
+        q
+          .eq('status', 'pending')
+          .eq('nextCheckAt', undefined)
+          .lt('createdAt', now - RECONCILE_STALE_AFTER_MS)
       )
-      .take(limit)
-    return purchases.map((purchase) => ({
-      checkoutId: purchase.checkoutId,
-      status: purchase.status,
-      createdAt: purchase.createdAt,
-    }))
+      .first()
+    const retry = await ctx.db
+      .query('polarPurchases')
+      .withIndex('by_status_next_check_created', (q) =>
+        q.eq('status', 'pending').gt('nextCheckAt', undefined).lte('nextCheckAt', now)
+      )
+      .first()
+    const purchase =
+      unchecked &&
+      (retry?.nextCheckAt === undefined ||
+        unchecked.createdAt + RECONCILE_STALE_AFTER_MS <= retry.nextCheckAt)
+        ? unchecked
+        : retry
+    if (!purchase) return null
+    await ctx.db.patch(purchase._id, { nextCheckAt: now + RECHECK_DELAY_MS })
+    return summarize(purchase)
   },
 })
 
-export const getPurchaseSummary = internalQuery({
+// Commit the retry before the HTTP lookup, even when the API key is missing.
+// Replaying the same paid signal must never extend the verification window.
+export const recordPaidSignal = internalMutation({
   args: { checkoutId: v.string() },
   handler: async (ctx, args) => {
     const purchase = await ctx.db
       .query('polarPurchases')
       .withIndex('by_checkout', (q) => q.eq('checkoutId', args.checkoutId))
       .first()
-    if (!purchase) {
-      return null
+    if (!purchase) return null
+    if (purchase.status === 'completed' || purchase.paidSignalAt !== undefined) {
+      return summarize(purchase)
     }
-    return {
-      checkoutId: purchase.checkoutId,
-      status: purchase.status,
-      createdAt: purchase.createdAt,
+
+    const now = Date.now()
+    const retry = {
+      status: 'pending' as const,
+      failedAt: undefined,
+      failureReason: undefined,
+      paidSignalAt: now,
+      nextCheckAt: now,
     }
+    await ctx.db.patch(purchase._id, retry)
+    return summarize({ ...purchase, ...retry })
   },
 })
 
@@ -298,7 +339,7 @@ export const reconcileCheckout = internalAction({
     source: v.string(),
   },
   handler: async (ctx, args): Promise<'settled' | 'skipped' | 'retry'> => {
-    const purchase = await ctx.runQuery(internal.polarReconcile.getPurchaseSummary, {
+    const purchase = await ctx.runMutation(internal.polarReconcile.recordPaidSignal, {
       checkoutId: args.checkoutId,
     })
     if (!purchase) {
@@ -347,18 +388,14 @@ export const reconcilePendingPurchases = internalAction({
       return { skipped: true as const, checked: 0, settled: 0 }
     }
 
-    const now = Date.now()
-    const purchases = await ctx.runQuery(internal.polarReconcile.listStalePendingPurchases, {
-      createdBefore: now - RECONCILE_STALE_AFTER_MS,
-      limit: RECONCILE_BATCH_SIZE,
-    })
-
     let checked = 0
     let settled = 0
-    for (const purchase of purchases) {
+    while (checked < RECONCILE_BATCH_SIZE) {
+      const purchase = await ctx.runMutation(internal.polarReconcile.claimNextDuePurchase, {})
+      if (!purchase) break
       checked += 1
       try {
-        const result = await reconcilePurchase(ctx, config, purchase, 'reconcile', now)
+        const result = await reconcilePurchase(ctx, config, purchase, 'reconcile', Date.now())
         if (result === 'unauthorized') {
           // A bad key fails for every row; stop instead of hammering the API.
           break
@@ -373,7 +410,7 @@ export const reconcilePendingPurchases = internalAction({
       }
     }
 
-    if (purchases.length === RECONCILE_BATCH_SIZE) {
+    if (checked === RECONCILE_BATCH_SIZE) {
       console.warn('[Polar Reconcile] Batch limit reached; remaining purchases wait for next run')
     }
 
