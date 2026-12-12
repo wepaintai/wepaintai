@@ -2,12 +2,17 @@ import React, { memo, useState } from 'react'
 import { useQuery, useAction } from 'convex/react'
 import { api } from '../../convex/_generated/api'
 import { Coins, Loader2 } from 'lucide-react'
+import { usePaintingEditor } from '../context/PaintingEditorContext'
+import { rememberCheckout } from '../hooks/useCheckoutReturn'
+import { useAuthState } from '../lib/auth-client'
 
 interface TokenDisplayProps {
   className?: string
 }
 
 export const TokenDisplay = memo(function TokenDisplay({ className = '' }: TokenDisplayProps) {
+  const { validSessionId } = usePaintingEditor()
+  const { userId } = useAuthState()
   const [showPurchaseModal, setShowPurchaseModal] = useState(false)
   const [purchasing, setPurchasing] = useState(false)
   const [selectedPackageKey, setSelectedPackageKey] = useState<'50_tokens' | '125_tokens'>(
@@ -29,11 +34,13 @@ export const TokenDisplay = memo(function TokenDisplay({ className = '' }: Token
 
     setPurchasing(true)
     try {
-      const { checkoutUrl } = await createCheckout({
+      const { checkoutUrl, checkoutId } = await createCheckout({
         packageKey: selectedPackageKey,
       })
 
-      // Redirect to Polar checkout
+      // Capture the session from the purchase click, even if the editor
+      // switches paintings while the checkout request is in flight.
+      rememberCheckout(validSessionId, checkoutId, userId)
       window.location.href = checkoutUrl
     } catch (error) {
       console.error('Error creating checkout:', error)
@@ -70,9 +77,7 @@ export const TokenDisplay = memo(function TokenDisplay({ className = '' }: Token
               <div className="bg-white/5 border border-white/10 p-4 rounded-lg">
                 <div className="flex justify-between items-center mb-2">
                   <span className="font-medium text-white/90">Current Balance</span>
-                  <span className="text-lg font-bold text-white">
-                    {tokenBalance.tokens} tokens
-                  </span>
+                  <span className="text-lg font-bold text-white">{tokenBalance.tokens} tokens</span>
                 </div>
                 <div className="text-sm text-white/60">
                   Lifetime used: {tokenBalance.lifetimeUsed} tokens
