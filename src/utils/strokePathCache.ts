@@ -1,4 +1,8 @@
-import { getStroke } from 'perfect-freehand'
+import {
+  getStrokeOutlinePoints,
+  getStrokePoints,
+  type StrokeOptions as FreehandOptions,
+} from 'perfect-freehand'
 
 export interface StrokePoint {
   x: number
@@ -66,6 +70,27 @@ export function getSvgPathFromStroke(points: number[][], closed: boolean = true)
   return parts.join('')
 }
 
+// Match the distance perfect-freehand skips when filtering noise at the end of a stroke.
+const END_NOISE_THRESHOLD = 3
+
+function getBrushPath(points: readonly StrokePoint[], options: FreehandOptions): string {
+  const samples = getStrokePoints(points as StrokePoint[], options)
+  const end = samples.at(-1)
+  const roundTip = options.end?.cap && !options.end.taper
+
+  if (options.last && roundTip && end && end.distance < END_NOISE_THRESHOLD) {
+    // Orient the cap along the segment entering the filtered tail. A tiny turn
+    // at release can otherwise pinch the outline. Keep the actual endpoint.
+    for (let i = samples.length - 2; i >= 0; i--) {
+      if (end.runningLength - samples[i].runningLength < END_NOISE_THRESHOLD) continue
+      end.vector = samples[i + 1].vector
+      break
+    }
+  }
+
+  return getSvgPathFromStroke(getStrokeOutlinePoints(samples, options))
+}
+
 function buildOptionsKey(options: StrokeOptions): string {
   return `${options.size}|${options.smoothing}|${options.thinning}|${options.streamline}|${options.startTaper}|${options.startCap ? 1 : 0}|${options.endTaper}|${options.endCap ? 1 : 0}|${options.last === false ? 0 : 1}`
 }
@@ -98,7 +123,7 @@ export function getCachedStrokePath(
     }
   }
 
-  const outlinePoints = getStroke(points as StrokePoint[], {
+  const pathData = getBrushPath(points, {
     size: options.size,
     smoothing: options.smoothing,
     thinning: options.thinning,
@@ -114,7 +139,6 @@ export function getCachedStrokePath(
     },
     last: options.last !== false,
   })
-  const pathData = getSvgPathFromStroke(outlinePoints)
 
   if (useCache) {
     let byOptions = solidPathCache.get(points)
@@ -172,7 +196,7 @@ export function getCachedRainbowSegments(
         const colorProgress = (segmentMidDistance / 200) % 1
         const color = getRainbowColor(colorProgress)
 
-        const outlinePoints = getStroke(segmentPoints, {
+        const pathData = getBrushPath(segmentPoints, {
           size,
           smoothing: 0.35,
           thinning: 0.2,
@@ -182,7 +206,6 @@ export function getCachedRainbowSegments(
           end: { taper: 0, cap: true },
           last: i === points.length - 1,
         })
-        const pathData = getSvgPathFromStroke(outlinePoints)
         if (pathData) {
           segments.push({
             keyOffset: segmentStartIdx,
