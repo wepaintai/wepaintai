@@ -1,23 +1,32 @@
-import { defineConfig } from 'vite'
-import { tanstackStart } from '@tanstack/react-start/plugin/vite'
-import { nitro } from 'nitro/vite'
-import viteReact from '@vitejs/plugin-react'
-import tailwindcss from '@tailwindcss/vite'
+import inertia from '@inertiajs/vite';
+import tailwindcss from '@tailwindcss/vite';
+import react from '@vitejs/plugin-react';
+import laravel from 'laravel-vite-plugin';
+import { defineConfig, lazyPlugins } from 'vite-plus';
 
 export default defineConfig({
-  // serverDir enables nitro's server/ conventions (middleware/, plugins/, …)
-  plugins: [tanstackStart(), nitro({ serverDir: 'server' }), viteReact(), tailwindcss()],
-  ssr: {
-    // Required by @convex-dev/better-auth for TanStack Start SSR
-    noExternal: ['@convex-dev/better-auth'],
-  },
-  build: {
-    cssCodeSplit: true,
-    assetsInlineLimit: 0, // Force CSS to be a separate file
-    rollupOptions: {
-      output: {
-        assetFileNames: 'assets/[name]-[hash][extname]',
-      },
+    lint: {
+        ignorePatterns: ['public/**', 'bootstrap/ssr/**', 'storage/**', 'target/**'],
+        options: { denyWarnings: false, typeAware: false, typeCheck: false },
     },
-  },
-})
+    fmt: {
+        printWidth: 120,
+        tabWidth: 2,
+        singleQuote: true,
+        ignorePatterns: ['**/*.md', 'resources/views/**'],
+    },
+    plugins: lazyPlugins(() => [
+        laravel({
+            input: 'resources/js/app.tsx',
+            refresh: ['resources/views/**'],
+            detectTls: false,
+        }),
+        inertia(),
+        react(),
+        tailwindcss(),
+    ]),
+    server: {
+        host: 'localhost',
+        watch: { ignored: ['**/storage/**', '**/target/**'] },
+    },
+});

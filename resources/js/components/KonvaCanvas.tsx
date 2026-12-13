@@ -1,0 +1,2065 @@
+import React, { useRef, useEffect, useState, useCallback, useMemo, forwardRef, useImperativeHandle, memo } from 'react'
+import { Stage, Layer, Path, Image as KonvaImage, Circle, Text, Group, Arc, Transformer, Line } from 'react-konva'
+import Konva from 'konva'
+import type { Stroke, UserPresence } from '../hooks/usePaintingSession'
+import {
+  useRemoteCursors,
+  useRemoteStrokes,
+  type P2PLiveStore,
+} from '../lib/webrtc/p2pLiveStore'
+import { usePaintingEditor } from '../context/PaintingEditorContext'
+import { apiFetch, emitTopic } from '../lib/api'
+import type { Id } from '../lib/types'
+import { Layer as LayerType } from './ToolPanel'
+import { shouldShowAdminFeatures } from '../utils/environment'
+import { uploadImageFile, validateImageFile, type UploadIntent } from '../utils/imageUpload'
+import { useClipboardContext } from '../context/ClipboardContext'
+import {
+  calculateCaptureDimensions,
+  getCapturePreset,
+  getRasterExportPixelRatio,
+  type CanvasCapturePreset,
+  type CanvasCaptureResult,
+} from '../utils/canvasCapture'
+import { installUnloadGuard, registerUnsavedWorkCounter } from '../lib/unsavedChanges'
+import { reconcilePendingStrokes } from '../utils/pendingStrokes'
+import {
+  IDENTITY_EASING,
+  getCachedRainbowSegments,
+  getCachedStrokePath,
+  getRainbowColor,
+  type StrokeOptions,
+} from '../utils/strokePathCache'
+
+interface Point {
+  x: number
+  y: number
+  pressure?: number
+}
+
+interface LocalStroke {
+  points: Point[]
+  color: string
+  size: number
+  opacity?: number
+  id?: string
+  isPending?: boolean
+  isLive?: boolean
+  isEraser?: boolean
+  colorMode?: 'solid' | 'rainbow'
+  targetLayerId?: string
+}
+
+type StrokeGeometryOptions = Omit<StrokeOptions, 'size' | 'last'>
+
+const RAINBOW_CURSOR_ANGLES = Array.from({ length: 12 }, (_, i) => ({
+  index: i,
+  rotation: i * 30,
+  color: getRainbowColor(i / 12),
+}))
+
+const RainbowSegmentsPath = memo(function RainbowSegmentsPath({
+  idPrefix,
+  points,
+  size,
+  opacity,
+  name,
+  cacheable = true,
+}: {
+  idPrefix: string
+  points: readonly Point[]
+  size: number
+  opacity: number
+  name?: string
+  cacheable?: boolean
+}) {
+  const segments = getCachedRainbowSegments(points, size, cacheable)
+  if (segments.length === 0) return null
+  return (
+    <>
+      {segments.map((seg) => (
+        <Path
+          key={`${idPrefix}-${seg.keyOffset}`}
+          name={name}
+          data={seg.pathData}
+          fill={seg.color}
+          opacity={opacity}
+          listening={false}
+          perfectDrawEnabled={false}
+        />
+      ))}
+    </>
+  )
+})
+
+// Memoized stroke component that computes & caches its own path only when
+// the stroke reference or brush geometry options actually change.
+const StrokePath = memo(function StrokePath({
+  stroke,
+  geometryOptions,
+}: {
+  stroke: Stroke
+  geometryOptions: StrokeGeometryOptions
+}) {
+  if (stroke.colorMode === 'rainbow' && !stroke.isEraser) {
+    return (
+      <RainbowSegmentsPath
+        idPrefix={stroke._id}
+        points={stroke.points}
+        size={stroke.brushSize}
+        opacity={stroke.opacity}
+        cacheable
+      />
+    )
+  }
+
+  const pathData = getCachedStrokePath(stroke.points, {
+    ...geometryOptions,
+    size: stroke.brushSize,
+    last: true,
+  })
+  if (!pathData) return null
+
+  return (
+    <Path
+      data={pathData}
+      fill={stroke.isEraser ? '#000000' : stroke.brushColor}
+      opacity={stroke.opacity}
+      globalCompositeOperation={stroke.isEraser ? 'destination-out' : 'source-over'}
+      listening={false}
+      perfectDrawEnabled={false}
+    />
+  )
+}, (prev, next) =>
+  prev.stroke === next.stroke && prev.geometryOptions === next.geometryOptions
+)
+
+const PersistedStrokes = memo(function PersistedStrokes({
+  strokes,
+  geometryOptions,
+}: {
+  strokes: readonly Stroke[]
+  geometryOptions: StrokeGeometryOptions
+}) {
+  return (
+    <>
+      {strokes.map((stroke) => (
+        <StrokePath key={stroke._id} stroke={stroke} geometryOptions={geometryOptions} />
+      ))}
+    </>
+  )
+})
+
+const PendingLayerStrokes = memo(function PendingLayerStrokes({
+  strokes,
+  geometryOptions,
+}: {
+  strokes: readonly LocalStroke[]
+  geometryOptions: StrokeGeometryOptions
+}) {
+  return (
+    <>
+      {strokes.map((pendingStroke) => {
+        if (pendingStroke.colorMode === 'rainbow' && !pendingStroke.isEraser && pendingStroke.points.length >= 2) {
+          return (
+            <RainbowSegmentsPath
+              key={pendingStroke.id}
+              idPrefix={pendingStroke.id || 'pending'}
+              points={pendingStroke.points}
+              size={pendingStroke.size}
+              opacity={pendingStroke.opacity || 1}
+              cacheable
+            />
+          )
+        }
+        const pathData = getCachedStrokePath(pendingStroke.points, {
+          ...geometryOptions,
+          size: pendingStroke.size,
+          last: true,
+        })
+        if (!pathData) return null
+        return (
+          <Path
+            key={pendingStroke.id}
+            data={pathData}
+            fill={pendingStroke.isEraser ? '#000000' : pendingStroke.color}
+            opacity={pendingStroke.opacity || 1}
+            globalCompositeOperation={pendingStroke.isEraser ? 'destination-out' : 'source-over'}
+            listening={false}
+            perfectDrawEnabled={false}
+          />
+        )
+      })}
+    </>
+  )
+})
+
+/**
+ * P2P remote live strokes. Subscribes to the live store itself so incoming
+ * stroke packets re-render only this layer, not KonvaCanvas or PaintingView.
+ */
+const RemoteStrokesLayer = memo(function RemoteStrokesLayer({
+  liveStore,
+  width,
+  height,
+  getStrokePathData,
+}: {
+  liveStore: P2PLiveStore
+  width: number
+  height: number
+  getStrokePathData: (stroke: LocalStroke) => { pathData: string }
+}) {
+  const remoteStrokes = useRemoteStrokes(liveStore)
+  return (
+    <>
+      {Array.from(remoteStrokes.values()).map((remoteStroke) => {
+        if (remoteStroke.points.length === 0) return null
+
+        // Denormalize points from 0-1 to canvas coordinates
+        const denormalizedPoints = remoteStroke.points.map(p => ({
+          x: p.x * width,
+          y: p.y * height,
+          pressure: p.pressure
+        }))
+
+        const { pathData } = getStrokePathData({
+          points: denormalizedPoints,
+          color: remoteStroke.color,
+          size: remoteStroke.size,
+          opacity: 0.8, // Slightly transparent for preview
+          isLive: true,
+        })
+
+        if (!pathData) return null
+
+        return (
+          <Path
+            key={`${remoteStroke.peerId}:${remoteStroke.strokeId}`}
+            data={pathData}
+            fill={remoteStroke.color}
+            opacity={0.8}
+            listening={false}
+            perfectDrawEnabled={false}
+          />
+        )
+      })}
+    </>
+  )
+})
+
+/**
+ * P2P remote cursors. Subscribes to the live store itself so incoming cursor
+ * packets (up to ~30 Hz per peer) re-render only this layer.
+ */
+const RemoteCursorsLayer = memo(function RemoteCursorsLayer({
+  liveStore,
+  width,
+  height,
+  presence,
+}: {
+  liveStore: P2PLiveStore
+  width: number
+  height: number
+  presence: ReadonlyArray<UserPresence>
+}) {
+  const remoteCursors = useRemoteCursors(liveStore)
+  const presenceByPeerKey = useMemo(() => {
+    const map = new Map<string, UserPresence>()
+    for (const p of presence) {
+      map.set(p._id, p)
+      map.set(p.userName, p)
+      if (p.userId) map.set(p.userId.toString(), p)
+    }
+    return map
+  }, [presence])
+
+  return (
+    <>
+      {Array.from(remoteCursors.entries()).map(([peerId, cursor]) => {
+        const x = cursor.x * width
+        const y = cursor.y * height
+
+        const peer = presenceByPeerKey.get(peerId)
+        const peerColor = peer?.userColor || '#666666'
+        const peerName = peer?.userName || peerId.substring(0, 8)
+
+        return (
+          <Group key={peerId} x={x} y={y} listening={false}>
+            <Circle
+              radius={cursor.drawing ? 8 : 5}
+              fill={peerColor}
+              stroke={cursor.drawing ? '#000000' : '#FFFFFF'}
+              strokeWidth={cursor.drawing ? 2 : 1}
+              perfectDrawEnabled={false}
+            />
+            <Text
+              text={peerName}
+              fontSize={11}
+              fontStyle="bold"
+              fill="white"
+              stroke={peerColor}
+              strokeWidth={3}
+              x={-20}
+              y={-25}
+              align="center"
+              perfectDrawEnabled={false}
+            />
+          </Group>
+        )
+      })}
+    </>
+  )
+})
+
+interface KonvaCanvasProps {
+  sessionId: Id<"paintingSessions"> | null
+  canEdit?: boolean
+  color: string
+  size: number
+  opacity: number
+  colorMode?: 'solid' | 'rainbow'
+  onStrokeEnd?: () => void
+  layers: LayerType[]
+  selectedTool?: string
+  activeLayerId?: string
+  activePaintLayerId?: string | null
+  onImageUploaded?: (imageId: Id<"uploadedImages">) => void
+  // perfect-freehand options
+  smoothing?: number
+  thinning?: number
+  streamline?: number
+  easing?: (t: number) => number
+  startTaper?: number
+  startCap?: boolean
+  endTaper?: number
+  endCap?: boolean
+}
+
+export interface CanvasRef {
+  clear: () => void
+  undo: () => void
+  captureContent: (preset: CanvasCapturePreset) => CanvasCaptureResult | undefined
+  getDimensions: () => { width: number; height: number }
+  forceRedraw: () => void
+}
+
+const CAPTURE_OVERLAY_NAME = 'capture-overlay'
+
+const KonvaCanvasComponent = (props: KonvaCanvasProps, ref: React.Ref<CanvasRef>) => {
+  const {
+    sessionId,
+    color,
+    size,
+    opacity,
+    colorMode = 'solid',
+    onStrokeEnd,
+    layers,
+    activePaintLayerId,
+    selectedTool = 'brush',
+    activeLayerId,
+    onImageUploaded,
+    // perfect-freehand options
+    smoothing = 0.5,
+    thinning = 0.5,
+    streamline = 0.5,
+    easing = IDENTITY_EASING,
+    startTaper = 0,
+    startCap = true,
+    endTaper = 0,
+    endCap = true,
+  } = props
+  
+  const stageRef = useRef<Konva.Stage>(null)
+  const strokeLayerRef = useRef<Konva.Layer>(null)
+  const imageLayerRef = useRef<Konva.Layer>(null)
+  const aiImageLayerRef = useRef<Konva.Layer>(null)
+  const drawingLayerRef = useRef<Konva.Layer>(null)
+  const cursorGroupRef = useRef<Konva.Group>(null)
+  const transformerRef = useRef<Konva.Transformer>(null)
+  // Node refs for attaching transformer
+  const paintGroupRefs = useRef<Map<string, Konva.Group>>(new Map())
+  const imageNodeRefs = useRef<Map<string, Konva.Image>>(new Map())
+  const aiImageNodeRefs = useRef<Map<string, Konva.Image>>(new Map())
+    
+  const [isDrawing, setIsDrawing] = useState(false)
+  const isDrawingRef = useRef(false)
+  const [currentStroke, setCurrentStroke] = useState<Point[]>([])
+  const currentStrokeRef = useRef<Point[]>([])
+  const currentStrokeIdRef = useRef<string | null>(null)
+  const [pendingStrokes, setPendingStrokes] = useState<Map<string, LocalStroke>>(new Map())
+  const strokeEndedRef = useRef(false)
+  const loadedImagesRef = useRef<Map<string, HTMLImageElement>>(new Map())
+  const loadingImageIdsRef = useRef<Set<string>>(new Set())
+  const containerRef = useRef<HTMLDivElement>(null)
+  const [dimensions, setDimensions] = useState({ width: 0, height: 0 })
+  const [konvaImages, setKonvaImages] = useState<Map<string, HTMLImageElement>>(new Map())
+  // Track which images we have auto-fitted to avoid re-fitting after user moves/scales
+  const autoFittedRef = useRef<Set<string>>(new Set())
+  // Map to track pending strokes by their temporary IDs to backend IDs
+  const pendingStrokeIdsRef = useRef<Map<string, Id<"strokes"> | null>>(new Map())
+  // Latest backend stroke ids, kept for resolvePendingStroke's race check
+  const confirmedStrokeIdsRef = useRef<Set<string>>(new Set())
+  // Called when addStrokeToSession settles — possibly much later, after a
+  // failed stroke has been queued and replayed. A backend id links the
+  // optimistic stroke so the confirmation effect can clear it once the real
+  // stroke arrives; undefined means the stroke was permanently dropped
+  // (poison pill / clear-canvas discard), so remove the optimistic copy
+  // instead of letting it render forever.
+  const resolvePendingStroke = useCallback((tempId: string, strokeId: Id<"strokes"> | undefined) => {
+    if (strokeId && !confirmedStrokeIdsRef.current.has(strokeId)) {
+      pendingStrokeIdsRef.current.set(tempId, strokeId)
+    } else {
+      // Either dropped, or the backend stroke already arrived via the query
+      // before this mapping landed (the confirmation effect can no longer
+      // match it) — clear the optimistic copy now.
+      pendingStrokeIdsRef.current.delete(tempId)
+      setPendingStrokes(prev => {
+        if (!prev.has(tempId)) return prev
+        const map = new Map(prev)
+        map.delete(tempId)
+        return map
+      })
+    }
+  }, [])
+  // Imperatively position/show/hide the brush cursor Konva group so pointermove
+  // never triggers a React re-render of the canvas.
+  const updateCursorIndicator = useCallback((pt: Point | null) => {
+    const group = cursorGroupRef.current
+    if (!group) return
+    if (pt) {
+      group.position({ x: pt.x, y: pt.y })
+      if (!group.visible()) group.visible(true)
+    } else {
+      if (!group.visible()) return
+      group.visible(false)
+    }
+    group.getLayer()?.batchDraw()
+  }, [])
+
+  // Track if mouse is over the canvas stage (via ref-backed shared context)
+  const { isMouseOverCanvasRef, setIsMouseOverCanvas, isMouseOverToolboxRef, isAIModalOpenRef } = useClipboardContext()
+  // Eraser masks for image layers - maps layer ID to array of eraser strokes
+  const [imageMasks, setImageMasks] = useState<Map<string, LocalStroke[]>>(new Map())
+  // Drag and drop state
+  const [isDragOver, setIsDragOver] = useState(false)
+  const [isUploading, setIsUploading] = useState(false)
+
+  // Consume shared session, layer, image, and P2P state from the single editor
+  // controller mounted in PaintingView (avoids duplicate subscriptions & side effects).
+  const {
+    canEdit: sessionCanEdit,
+    guestKey,
+    editKey,
+    strokes,
+    rawStrokes,
+    presence,
+    currentUser,
+    selfPresenceId,
+    addStrokeToSession,
+    updateUserPresence,
+    images,
+    uploadedImages,
+    aiImages,
+    paintLayers: paintLayersData,
+    updateImageTransform,
+    updateAIImageTransform,
+    updatePaintLayer: updatePaintLayerTransform,
+    p2p: {
+      isConnected: isP2PConnected,
+      liveStore: p2pLiveStore,
+      sendStrokePoint,
+      sendCursorPosition,
+    },
+  } = usePaintingEditor()
+
+  const effectiveCanEdit = props.canEdit ?? sessionCanEdit
+
+  // Image upload: intent (+ secret token) -> POST /api/uploads/image -> commit
+  const createUploadIntent = useCallback(
+    async (args: { sessionId: Id<'paintingSessions'>; guestKey?: string; editKey?: string }) =>
+      apiFetch<UploadIntent>(`/app/sessions/${args.sessionId}/upload-intents`, {
+        method: 'POST',
+        body: { guestKey: args.guestKey, editKey: args.editKey },
+        guestKey: args.guestKey,
+        editKey: args.editKey,
+      }),
+    [],
+  )
+  const commitImageUpload = useCallback(
+    async (args: {
+      sessionId: Id<'paintingSessions'>
+      intentId: Id<'imageUploadIntents'>
+      uploadToken: string
+      filename: string
+      x: number
+      y: number
+      canvasWidth?: number
+      canvasHeight?: number
+      guestKey?: string
+      editKey?: string
+    }) => {
+      const res = await apiFetch<{ imageId: Id<'uploadedImages'> }>(
+        `/app/sessions/${args.sessionId}/images/commit`,
+        {
+          method: 'POST',
+          body: args,
+          guestKey: args.guestKey,
+          editKey: args.editKey,
+        },
+      )
+      emitTopic(args.sessionId, 'images')
+      return res.imageId
+    },
+    [],
+  )
+
+  // Stable geometry options object for memoized stroke renderers
+  const strokeGeometryOptions = useMemo<StrokeGeometryOptions>(
+    () => ({
+      smoothing,
+      thinning,
+      streamline,
+      easing,
+      startTaper,
+      startCap,
+      endTaper,
+      endCap,
+    }),
+    [smoothing, thinning, streamline, easing, startTaper, startCap, endTaper, endCap],
+  )
+
+  // Precomputed layer & image lookup maps (O(1) access during render & pointer events)
+  const sortedLayers = useMemo(
+    () =>
+      [...layers].sort(
+        (a, b) =>
+          (a.order - b.order) ||
+          ((a.type === 'paint' ? 1 : 0) - (b.type === 'paint' ? 1 : 0)),
+      ),
+    [layers],
+  )
+
+  const layersById = useMemo(() => {
+    const map = new Map<string, LayerType>()
+    for (const l of layers) map.set(l.id, l)
+    return map
+  }, [layers])
+
+  const paintLayersById = useMemo(() => {
+    const map = new Map<string, any>()
+    if (paintLayersData) {
+      for (const pl of paintLayersData as any[]) {
+        map.set(pl._id, pl)
+      }
+    }
+    return map
+  }, [paintLayersData])
+
+  const uploadedImagesById = useMemo(() => {
+    const map = new Map<string, (typeof uploadedImages)[number]>()
+    for (const img of uploadedImages) map.set(img._id, img)
+    return map
+  }, [uploadedImages])
+
+  const aiImagesById = useMemo(() => {
+    const map = new Map<string, (typeof aiImages)[number]>()
+    for (const img of aiImages) map.set(img._id, img)
+    return map
+  }, [aiImages])
+
+  // Group persisted strokes by layerId in O(S) once per strokes change
+  // (Convex returns strokes ordered ascending by strokeOrder already).
+  const strokesByLayerId = useMemo(() => {
+    const map = new Map<string, Stroke[]>()
+    for (const stroke of strokes) {
+      const lid = stroke.layerId
+      if (!lid) continue
+      let list = map.get(lid)
+      if (!list) {
+        list = []
+        map.set(lid, list)
+      }
+      list.push(stroke)
+    }
+    for (const list of map.values()) {
+      let sorted = true
+      for (let i = 1; i < list.length; i++) {
+        if (list[i].strokeOrder < list[i - 1].strokeOrder) {
+          sorted = false
+          break
+        }
+      }
+      if (!sorted) {
+        list.sort((a, b) => a.strokeOrder - b.strokeOrder)
+      }
+    }
+    return map
+  }, [strokes])
+
+  const pendingStrokesByLayerId = useMemo(() => {
+    const map = new Map<string, LocalStroke[]>()
+    for (const ps of pendingStrokes.values()) {
+      const lid = ps.targetLayerId
+      if (!lid) continue
+      let list = map.get(lid)
+      if (!list) {
+        list = []
+        map.set(lid, list)
+      }
+      list.push(ps)
+    }
+    return map
+  }, [pendingStrokes])
+
+  // Load images effect (deduplicated via loadingImageIdsRef; does not re-run on konvaImages changes)
+  useEffect(() => {
+    const loadImage = (id: string, url: string) => {
+      if (loadedImagesRef.current.has(id) || loadingImageIdsRef.current.has(id)) return
+      loadingImageIdsRef.current.add(id)
+
+      const img = new window.Image()
+      img.crossOrigin = 'anonymous'
+      img.onload = () => {
+        loadingImageIdsRef.current.delete(id)
+        loadedImagesRef.current.set(id, img)
+        setKonvaImages(prev => {
+          if (prev.get(id) === img) return prev
+          const next = new Map(prev)
+          next.set(id, img)
+          return next
+        })
+      }
+      img.onerror = () => {
+        loadingImageIdsRef.current.delete(id)
+      }
+      img.src = url
+    }
+
+    uploadedImages.forEach(image => {
+      if (image.url) {
+        loadImage(image._id, image.url)
+      }
+    })
+
+    aiImages.forEach(image => {
+      if (image.imageUrl) {
+        loadImage(image._id, image.imageUrl)
+      }
+    })
+  }, [uploadedImages, aiImages])
+
+  // Update dimensions when container resizes
+  useEffect(() => {
+    const updateDimensions = () => {
+      if (containerRef.current) {
+        const { clientWidth, clientHeight } = containerRef.current
+        setDimensions({ width: clientWidth, height: clientHeight })
+      }
+    }
+
+    // Use RAF to ensure DOM is ready
+    requestAnimationFrame(updateDimensions)
+    
+    // Also update on resize
+    window.addEventListener('resize', updateDimensions)
+    return () => window.removeEventListener('resize', updateDimensions)
+  }, [])
+
+  // Auto-fit newly loaded uploaded images to current canvas dimensions once
+  // Editors only: viewers can't write transforms (and would get Unauthorized)
+  useEffect(() => {
+    if (!effectiveCanEdit) return
+    if (uploadedImages.length === 0 || dimensions.width === 0 || dimensions.height === 0) return
+    uploadedImages.forEach((img) => {
+      if (!img || autoFittedRef.current.has(img._id)) return
+      // Use "cover" fit so the image fills the canvas (may crop on one axis), never upscale above 1
+      const desiredScale = Math.min(Math.max(dimensions.width / img.width, dimensions.height / img.height), 1)
+      const desiredX = dimensions.width / 2
+      const desiredY = dimensions.height / 2
+      const currentScale = typeof img.scale === 'number' ? img.scale : 1
+      if (Math.abs(currentScale - desiredScale) > 0.02 || Math.abs(img.x - desiredX) > 2 || Math.abs(img.y - desiredY) > 2) {
+        void updateImageTransform(img._id, {
+          scale: desiredScale,
+          scaleX: desiredScale,
+          scaleY: desiredScale,
+          x: desiredX,
+          y: desiredY,
+        })
+        autoFittedRef.current.add(img._id)
+      }
+    })
+  }, [effectiveCanEdit, uploadedImages, dimensions.width, dimensions.height, updateImageTransform])
+
+  // Auto-fit newly loaded AI images once as well
+  useEffect(() => {
+    if (!effectiveCanEdit) return
+    if (aiImages.length === 0 || dimensions.width === 0 || dimensions.height === 0) return
+    aiImages.forEach((img) => {
+      if (!img || autoFittedRef.current.has(img._id)) return
+      // Use "cover" fit for AI images as well
+      const desiredScale = Math.min(Math.max(dimensions.width / img.width, dimensions.height / img.height), 1)
+      const desiredX = dimensions.width / 2
+      const desiredY = dimensions.height / 2
+      const currentScale = typeof img.scale === 'number' ? img.scale : 1
+      if (Math.abs(currentScale - desiredScale) > 0.02 || Math.abs(img.x - desiredX) > 2 || Math.abs(img.y - desiredY) > 2) {
+        void updateAIImageTransform(img._id, {
+          scale: desiredScale,
+          scaleX: desiredScale,
+          scaleY: desiredScale,
+          x: desiredX,
+          y: desiredY,
+        })
+        autoFittedRef.current.add(img._id)
+      }
+    })
+  }, [effectiveCanEdit, aiImages, dimensions.width, dimensions.height, updateAIImageTransform])
+
+  // Warn before tab close while a stroke is mid-draw or still syncing
+  // (in-flight/queued strokes are counted in unsavedChanges/syncStatus)
+  useEffect(() => {
+    isDrawingRef.current = isDrawing
+  }, [isDrawing])
+  useEffect(() => {
+    installUnloadGuard()
+    return registerUnsavedWorkCounter(() => (isDrawingRef.current ? 1 : 0))
+  }, [])
+
+  // Remove confirmed strokes from pending when they appear in the backend
+  // strokes. Uses rawStrokes (not filtered by optimistic undo): a stroke the
+  // user undoes while its save is still in flight is still *confirmed*, and
+  // must not leave its optimistic copy stuck on the canvas.
+  useEffect(() => {
+    confirmedStrokeIdsRef.current = new Set(rawStrokes.map(s => s._id))
+    if (rawStrokes.length > 0) {
+      setPendingStrokes(prev =>
+        reconcilePendingStrokes(prev, pendingStrokeIdsRef.current, confirmedStrokeIdsRef.current)
+      )
+    }
+  }, [rawStrokes])
+
+  // Clean up pending strokes that haven't been confirmed after 30 seconds
+  useEffect(() => {
+    const cleanup = setInterval(() => {
+      setPendingStrokes(prev => {
+        // Only clean up if we have a lot of pending strokes (more than 20)
+        // Return prev unchanged when <= 20 to avoid triggering a re-render.
+        if (prev.size <= 20) return prev
+        const newPending = new Map(prev)
+        const firstKey = newPending.keys().next().value
+        if (firstKey) {
+          newPending.delete(firstKey)
+          pendingStrokeIdsRef.current.delete(firstKey)
+        }
+        return newPending
+      })
+    }, 30000)
+
+    return () => clearInterval(cleanup)
+  }, [])
+
+  // Clean up masks for deleted layers
+  useEffect(() => {
+    setImageMasks(prev => {
+      if (prev.size === 0) return prev
+      let changed = false
+      for (const [layerId] of prev) {
+        if (!layersById.has(layerId)) {
+          changed = true
+          break
+        }
+      }
+      if (!changed) return prev
+      const newMasks = new Map(prev)
+      for (const [layerId] of newMasks) {
+        if (!layersById.has(layerId)) {
+          newMasks.delete(layerId)
+        }
+      }
+      return newMasks
+    })
+  }, [layersById])
+
+  // Generate stroke path data (cached for completed strokes via WeakMap)
+  const getStrokePathData = useCallback((strokeData: LocalStroke) => {
+    if (strokeData.points.length === 0) return { pathData: '' }
+    const pathData = getCachedStrokePath(strokeData.points, {
+      ...strokeGeometryOptions,
+      size: strokeData.size,
+      last: !strokeData.isLive,
+    })
+    return { pathData }
+  }, [strokeGeometryOptions])
+
+  // Helper: map stage point to active paint layer local coordinates
+  const toActivePaintLayerLocal = useCallback((pt: Point): Point => {
+    if (!activeLayerId) return pt
+    const activeLayer = layersById.get(activeLayerId)
+    if (!activeLayer || activeLayer.type !== 'paint') return pt
+    const node = paintGroupRefs.current.get(activeLayerId)
+    const stage = stageRef.current
+    if (!node || !stage) return pt
+    const abs = node.getAbsoluteTransform().copy()
+    abs.invert()
+    const p = abs.point({ x: pt.x, y: pt.y })
+    return { x: p.x, y: p.y, pressure: pt.pressure }
+  }, [activeLayerId, layersById])
+
+  // Get pointer position
+  const getPointerPosition = useCallback((e: Konva.KonvaEventObject<PointerEvent>): Point => {
+    const stage = stageRef.current
+    if (!stage) return { x: 0, y: 0 }
+
+    const pos = stage.getPointerPosition()
+    if (!pos) return { x: 0, y: 0 }
+
+    return {
+      x: pos.x,
+      y: pos.y,
+      pressure: e.evt.pressure,
+    }
+  }, [])
+
+  // Handle pointer down
+  const handlePointerDown = useCallback((e: Konva.KonvaEventObject<PointerEvent>) => {
+    if (!effectiveCanEdit) return
+    
+    // Don't start drawing if transform tool is selected
+    if (selectedTool === 'transform') {
+      return
+    }
+    
+    const activeLayer = activeLayerId ? layersById.get(activeLayerId) : undefined
+
+    // Block painting/erasing if active layer is hidden
+    if (selectedTool === 'brush' || selectedTool === 'eraser') {
+      if (activeLayer && activeLayer.visible === false) {
+        return
+      }
+    }
+
+    // Check if erasing on a valid layer
+    if (selectedTool === 'eraser') {
+      if (!activeLayer || !['paint', 'image', 'ai-image'].includes(activeLayer.type)) {
+        return
+      }
+    }
+    
+    const stagePoint = getPointerPosition(e)
+    // If painting on a transformed paint layer, convert to layer-local coords for drawing only
+    const point = ((selectedTool === 'brush' || selectedTool === 'eraser') && activeLayer?.type === 'paint')
+      ? toActivePaintLayerLocal(stagePoint)
+      : stagePoint
+    
+    // Normal brush/eraser behavior
+    isDrawingRef.current = true
+    setIsDrawing(true)
+    strokeEndedRef.current = false
+
+    const initialPoints = [point]
+    currentStrokeRef.current = initialPoints
+    setCurrentStroke(initialPoints)
+    // Presence cursors render in stage coordinates, so don't send layer-local points
+    updateUserPresence(stagePoint.x, stagePoint.y, true, selectedTool)
+
+    // Initialize stroke ID for P2P
+    const strokeId = crypto.randomUUID()
+    currentStrokeIdRef.current = strokeId
+
+    // Send first point via P2P if connected
+    if (isP2PConnected && dimensions.width > 0) {
+      const normalizedX = point.x / dimensions.width
+      const normalizedY = point.y / dimensions.height
+      sendStrokePoint(strokeId, normalizedX, normalizedY, point.pressure || 0.5)
+    }
+  }, [effectiveCanEdit, getPointerPosition, toActivePaintLayerLocal, updateUserPresence, isP2PConnected, dimensions, sendStrokePoint, selectedTool, activeLayerId, layersById])
+
+  // Handle pointer move
+  const handlePointerMove = useCallback((e: Konva.KonvaEventObject<PointerEvent>) => {
+    if (!effectiveCanEdit) {
+      updateCursorIndicator(null)
+      const stage = e.target.getStage()
+      const container = stage?.container()
+      if (container) container.style.cursor = 'default'
+      return
+    }
+    const stagePoint = getPointerPosition(e)
+    const activeLayer = activeLayerId ? layersById.get(activeLayerId) : undefined
+    const activeLayerHidden = !!activeLayer && activeLayer.visible === false
+    const point = ((selectedTool === 'brush' || selectedTool === 'eraser') && activeLayer?.type === 'paint')
+      ? toActivePaintLayerLocal(stagePoint)
+      : stagePoint
+
+    // Imperatively update brush cursor indicator without triggering React re-renders
+    if (selectedTool === 'brush' || selectedTool === 'eraser') {
+      updateCursorIndicator(stagePoint)
+    } else {
+      updateCursorIndicator(null)
+    }
+
+    if (!isDrawingRef.current) {
+      // Still update presence even if not drawing, for cursor tracking
+      if (isP2PConnected && dimensions.width > 0) {
+        const normalizedX = stagePoint.x / dimensions.width
+        const normalizedY = stagePoint.y / dimensions.height
+        sendCursorPosition(normalizedX, normalizedY, false)
+      }
+      updateUserPresence(stagePoint.x, stagePoint.y, false, 'brush')
+      
+      // Update cursor based on tool
+      const stage = e.target.getStage()
+      if (stage) {
+        const container = stage.container()
+        if (container) {
+          if (selectedTool === 'transform') {
+            const target: any = e.target
+            const parent = target?.getParent?.()
+            const isTransformerChild = parent?.getClassName?.() === 'Transformer'
+            if (isTransformerChild) {
+              const name = target?.name?.() || ''
+              if (name === 'rotater') {
+                container.style.cursor = "url('/cursors/rotate.svg') 12 12, crosshair"
+              } else if (name === 'top-left' || name === 'bottom-right') {
+                container.style.cursor = 'nwse-resize'
+              } else if (name === 'top-right' || name === 'bottom-left') {
+                container.style.cursor = 'nesw-resize'
+              } else if (name === 'middle-left' || name === 'middle-right') {
+                container.style.cursor = 'ew-resize'
+              } else if (name === 'top-center' || name === 'bottom-center') {
+                container.style.cursor = 'ns-resize'
+              } else {
+                container.style.cursor = "url('/cursors/move.svg') 12 12, move"
+              }
+            } else {
+              const className = target?.getClassName?.()
+              if (className === 'Image' || className === 'Group') {
+                container.style.cursor = "url('/cursors/move.svg') 12 12, move"
+              } else {
+                container.style.cursor = 'default'
+              }
+            }
+          } else if (selectedTool === 'eraser' || selectedTool === 'brush') {
+            container.style.cursor = 'none'
+          } else {
+            container.style.cursor = 'crosshair'
+          }
+        }
+      }
+      return
+    }
+
+    // Handle drawing (only if brush or eraser tool is selected)
+    if (selectedTool !== 'brush' && selectedTool !== 'eraser') return
+    if (activeLayerHidden) return
+    
+    const newPoints = [...currentStrokeRef.current, point]
+    currentStrokeRef.current = newPoints
+    setCurrentStroke(newPoints)
+
+    // Send points via P2P if connected
+    const strokeId = currentStrokeIdRef.current
+    if (isP2PConnected && strokeId && dimensions.width > 0) {
+      const normalizedX = stagePoint.x / dimensions.width
+      const normalizedY = stagePoint.y / dimensions.height
+      sendStrokePoint(strokeId, normalizedX, normalizedY, point.pressure || 0.5)
+    }
+
+    // Update presence
+    if (isP2PConnected && dimensions.width > 0) {
+      const normalizedX = stagePoint.x / dimensions.width
+      const normalizedY = stagePoint.y / dimensions.height
+      sendCursorPosition(normalizedX, normalizedY, true)
+    }
+    updateUserPresence(stagePoint.x, stagePoint.y, true, selectedTool)
+  }, [effectiveCanEdit, getPointerPosition, toActivePaintLayerLocal, updateCursorIndicator, updateUserPresence, isP2PConnected, dimensions, sendStrokePoint, sendCursorPosition, selectedTool, activeLayerId, layersById])
+
+  // Commit the in-progress stroke points to Convex and register an optimistic pending copy
+  const commitStrokePoints = useCallback((finalStrokePoints: Point[]) => {
+    if (finalStrokePoints.length === 0) return
+
+    const activeLayer = activeLayerId ? layersById.get(activeLayerId) : undefined
+    const isErasingOnImageLayer =
+      selectedTool === 'eraser' &&
+      activeLayer &&
+      activeLayer.type !== 'stroke' &&
+      activeLayer.type !== 'paint'
+
+    if (isErasingOnImageLayer) {
+      const tempId = crypto.randomUUID()
+      const newPendingStroke: LocalStroke = {
+        points: finalStrokePoints,
+        color: '#000000',
+        size,
+        opacity: 1,
+        id: tempId,
+        isPending: true,
+        isEraser: true,
+        colorMode: 'solid',
+        targetLayerId: activeLayerId,
+      }
+      setPendingStrokes(prev => new Map(prev).set(tempId, newPendingStroke))
+      pendingStrokeIdsRef.current.set(tempId, null)
+      const layerIdToUse = activeLayerId || null
+      addStrokeToSession(finalStrokePoints, '#000000', size, 1, true, layerIdToUse, 'solid').then(strokeId => {
+        resolvePendingStroke(tempId, strokeId)
+      }).catch(err => {
+        console.error('[KonvaCanvas] Error saving eraser stroke on image layer:', err)
+      })
+      return
+    }
+
+    // Resolve target layer before adding pending stroke (single state update)
+    let layerIdToUse: string | null = null
+    if (activeLayer) {
+      if (selectedTool === 'brush' && (activeLayer.type === 'image' || activeLayer.type === 'ai-image')) {
+        layerIdToUse = activeLayerId || null
+      } else if (selectedTool === 'eraser' && (activeLayer.type === 'paint' || activeLayer.type === 'stroke')) {
+        layerIdToUse = activeLayerId || null
+      } else if (activeLayer.type === 'paint' || activeLayer.type === 'stroke') {
+        layerIdToUse = (activePaintLayerId || activeLayerId) || null
+      }
+    }
+    if (!layerIdToUse) {
+      const firstPaintLayer = layers.find(l => l.type === 'paint')
+      if (firstPaintLayer) {
+        layerIdToUse = firstPaintLayer.id
+      } else if (paintLayersData && (paintLayersData as any[]).length > 0) {
+        const firstFromData = (paintLayersData as any[])[0]?._id
+        if (firstFromData) layerIdToUse = firstFromData
+      }
+    }
+
+    const tempId = crypto.randomUUID()
+    const isEraser = selectedTool === 'eraser'
+    const effectiveColorMode = isEraser ? 'solid' : colorMode
+    const newPendingStroke: LocalStroke = {
+      points: finalStrokePoints,
+      color,
+      size,
+      opacity,
+      id: tempId,
+      isPending: true,
+      isEraser,
+      colorMode: effectiveColorMode,
+      targetLayerId: layerIdToUse || undefined,
+    }
+    setPendingStrokes(prev => new Map(prev).set(tempId, newPendingStroke))
+    pendingStrokeIdsRef.current.set(tempId, null)
+
+    addStrokeToSession(finalStrokePoints, color, size, opacity, isEraser, layerIdToUse, effectiveColorMode).then(strokeId => {
+      resolvePendingStroke(tempId, strokeId)
+    }).catch(err => {
+      console.error('[KonvaCanvas] Error saving stroke:', err)
+    })
+  }, [activeLayerId, activePaintLayerId, addStrokeToSession, color, colorMode, layers, layersById, opacity, paintLayersData, resolvePendingStroke, selectedTool, size])
+
+  // Handle pointer up
+  const handlePointerUp = useCallback((e: Konva.KonvaEventObject<PointerEvent>) => {
+    if (!isDrawingRef.current || strokeEndedRef.current || (selectedTool !== 'brush' && selectedTool !== 'eraser')) return
+    strokeEndedRef.current = true
+    isDrawingRef.current = false
+    setIsDrawing(false)
+
+    const stagePoint = getPointerPosition(e)
+    const activeLayer = activeLayerId ? layersById.get(activeLayerId) : undefined
+    if (activeLayer && activeLayer.visible === false) {
+      currentStrokeRef.current = []
+      currentStrokeIdRef.current = null
+      setCurrentStroke([])
+      onStrokeEnd?.()
+      return
+    }
+    const drawPoint = ((selectedTool === 'brush' || selectedTool === 'eraser') && activeLayer?.type === 'paint')
+      ? toActivePaintLayerLocal(stagePoint)
+      : stagePoint
+    const finalStrokePoints = [...currentStrokeRef.current, drawPoint]
+
+    commitStrokePoints(finalStrokePoints)
+
+    currentStrokeRef.current = []
+    currentStrokeIdRef.current = null
+    setCurrentStroke([])
+    onStrokeEnd?.()
+  }, [getPointerPosition, toActivePaintLayerLocal, commitStrokePoints, onStrokeEnd, selectedTool, activeLayerId, layersById])
+
+  // Fallback global listener to ensure drawing stops if pointer capture fails
+  // Uses currentStrokeRef so it is attached once per stroke instead of re-binding on every pixel.
+  useEffect(() => {
+    if (!isDrawing) return
+
+    const handleGlobalPointerUp = () => {
+      if (strokeEndedRef.current) return
+      strokeEndedRef.current = true
+      isDrawingRef.current = false
+      setIsDrawing(false)
+
+      const points = currentStrokeRef.current
+      if (points.length > 0) {
+        commitStrokePoints(points)
+      }
+
+      currentStrokeRef.current = []
+      currentStrokeIdRef.current = null
+      setCurrentStroke([])
+      onStrokeEnd?.()
+    }
+
+    document.addEventListener('pointerup', handleGlobalPointerUp)
+    return () => document.removeEventListener('pointerup', handleGlobalPointerUp)
+  }, [isDrawing, commitStrokePoints, onStrokeEnd])
+
+  // Handle pointer leave - hide cursor  
+  const handlePointerLeave = useCallback(() => {
+    // Stage pointer leave handled by container div now
+  }, [])
+
+  // Handle document mouse leave - hide cursor when mouse leaves window
+  useEffect(() => {
+    const handleDocumentMouseLeave = (e: MouseEvent) => {
+      // Check if mouse is leaving the document/window
+      if (e.clientY <= 0 || e.clientX <= 0 || 
+          e.clientX >= window.innerWidth || e.clientY >= window.innerHeight) {
+        updateCursorIndicator(null)
+        setIsMouseOverCanvas(false)
+      }
+    }
+
+    document.addEventListener('mouseleave', handleDocumentMouseLeave)
+    document.addEventListener('mouseout', handleDocumentMouseLeave)
+    
+    return () => {
+      document.removeEventListener('mouseleave', handleDocumentMouseLeave)
+      document.removeEventListener('mouseout', handleDocumentMouseLeave)
+    }
+  }, [updateCursorIndicator, setIsMouseOverCanvas])
+
+  // Drag and drop handlers
+  const handleDragOver = useCallback((e: React.DragEvent) => {
+    if (!effectiveCanEdit) return
+    e.preventDefault()
+    e.stopPropagation()
+    
+    // Check if the dragged item contains files
+    const hasFiles = e.dataTransfer.types.includes('Files')
+    if (hasFiles) {
+      setIsDragOver(true)
+    }
+  }, [effectiveCanEdit])
+
+  const handleDragLeave = useCallback((e: React.DragEvent) => {
+    if (!effectiveCanEdit) return
+    e.preventDefault()
+    e.stopPropagation()
+    
+    // Only hide drag over state if we're leaving the container entirely
+    const rect = containerRef.current?.getBoundingClientRect()
+    if (rect) {
+      const isOutside = e.clientX < rect.left || e.clientX > rect.right || 
+                       e.clientY < rect.top || e.clientY > rect.bottom
+      if (isOutside) {
+        setIsDragOver(false)
+      }
+    }
+  }, [effectiveCanEdit])
+
+  const handleDrop = useCallback(async (e: React.DragEvent) => {
+    e.preventDefault()
+    e.stopPropagation()
+    setIsDragOver(false)
+
+    if (!sessionId || !effectiveCanEdit || isUploading) return
+
+    const files = Array.from(e.dataTransfer.files)
+    const imageFile = files.find(file => file.type.startsWith('image/'))
+    
+    if (!imageFile) return
+
+    // Validate the file
+    const validation = validateImageFile(imageFile)
+    if (!validation.valid) {
+      console.error('Invalid file:', validation.error)
+      return
+    }
+
+    setIsUploading(true)
+
+    try {
+      const result = await uploadImageFile(
+        imageFile,
+        {
+          sessionId,
+          guestKey,
+          editKey,
+          canvasWidth: dimensions.width || 800,
+          canvasHeight: dimensions.height || 600,
+          onImageUploaded,
+        },
+        createUploadIntent,
+        commitImageUpload
+      )
+
+      if (!result.success) {
+        console.error('Upload failed:', result.error)
+      }
+    } catch (error) {
+      console.error('Drag and drop upload error:', error)
+    } finally {
+      setIsUploading(false)
+    }
+  }, [sessionId, effectiveCanEdit, isUploading, dimensions, onImageUploaded, createUploadIntent, commitImageUpload, guestKey, editKey])
+
+  // Clipboard paste handler: allow when over canvas or toolbox and when AI modal not open
+  useEffect(() => {
+    const onPaste = async (e: ClipboardEvent) => {
+      if (!sessionId || !effectiveCanEdit || isUploading) return;
+
+      // Block if AI modal is open
+      if (isAIModalOpenRef.current) return;
+
+      // Allow paste if mouse is over canvas or toolbox
+      if (!isMouseOverCanvasRef.current && !isMouseOverToolboxRef.current) return;
+
+      const active = document.activeElement as HTMLElement | null;
+      if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.isContentEditable)) {
+        return;
+      }
+
+      const dt = e.clipboardData;
+      if (!dt) return;
+
+      const items = Array.from(dt.items || []);
+      const imageItem = items.find(it => it.type && it.type.startsWith('image/'));
+      if (!imageItem) return;
+
+      const file = imageItem.getAsFile();
+      if (!file) return;
+
+      e.preventDefault();
+
+      const ext = (file.type?.split('/')[1] || 'png').toLowerCase();
+      const filename = file.name && file.name.trim().length > 0 ? file.name : `pasted-image-${Date.now()}.${ext}`;
+
+      let fileWithName: File;
+      try {
+        fileWithName = new File([file], filename, { type: file.type || 'image/png' });
+      } catch {
+        (file as any).name = filename;
+        fileWithName = file as File;
+      }
+
+      const validation = validateImageFile(fileWithName);
+      if (!validation.valid) {
+        console.error('Invalid pasted image:', validation.error);
+        return;
+      }
+
+      setIsUploading(true);
+      try {
+        const result = await uploadImageFile(
+          fileWithName,
+          {
+            sessionId,
+            guestKey,
+            editKey,
+            canvasWidth: dimensions.width || 800,
+            canvasHeight: dimensions.height || 600,
+            onImageUploaded,
+          },
+          createUploadIntent,
+          commitImageUpload
+        );
+        if (!result.success) {
+          console.error('Pasted image upload failed:', result.error);
+        }
+      } catch (err) {
+        console.error('Clipboard paste upload error:', err);
+      } finally {
+        setIsUploading(false);
+      }
+    };
+
+    document.addEventListener('paste', onPaste);
+    return () => document.removeEventListener('paste', onPaste);
+  }, [
+    sessionId,
+    effectiveCanEdit,
+    isUploading,
+    isMouseOverCanvasRef,
+    isMouseOverToolboxRef,
+    isAIModalOpenRef,
+    guestKey,
+    editKey,
+    dimensions.width,
+    dimensions.height,
+    onImageUploaded,
+    createUploadIntent,
+    commitImageUpload,
+  ]);
+
+  // Expose methods via ref
+  useImperativeHandle(ref, () => ({
+    clear: () => {
+      // Clear all layers
+      strokeLayerRef.current?.clear()
+      imageLayerRef.current?.clear()
+      aiImageLayerRef.current?.clear()
+      drawingLayerRef.current?.clear()
+      
+      setPendingStrokes(new Map())
+      pendingStrokeIdsRef.current.clear()
+      currentStrokeRef.current = []
+      currentStrokeIdRef.current = null
+      isDrawingRef.current = false
+      setCurrentStroke([])
+      setIsDrawing(false)
+      strokeEndedRef.current = false
+      loadedImagesRef.current.clear()
+      loadingImageIdsRef.current.clear()
+      setImageMasks(new Map())
+    },
+    undo: () => {
+      // console.warn('KonvaCanvas.undo() is deprecated. Use session-level undo instead.')
+    },
+    captureContent: (preset) => {
+      const stage = stageRef.current
+      if (!stage || stage.width() <= 0 || stage.height() <= 0) {
+        return undefined
+      }
+
+      const visibleLayerIds = new Set(layers.filter((layer) => layer.visible).map((layer) => layer.id))
+      const rasterScales = images
+        .filter((image) => visibleLayerIds.has(image._id))
+        .flatMap((image) => [image.scaleX ?? image.scale, image.scaleY ?? image.scale])
+        .filter((scale): scale is number => typeof scale === 'number')
+      const captureDimensions = calculateCaptureDimensions({
+        width: stage.width(),
+        height: stage.height(),
+        preset,
+        desiredPixelRatio: preset === 'export' ? getRasterExportPixelRatio(rasterScales) : undefined,
+      })
+      if (!captureDimensions) return undefined
+
+      const overlayNodes = stage.find(`.${CAPTURE_OVERLAY_NAME}`)
+      const overlayVisibility = overlayNodes.map((node) => node.visible())
+
+      try {
+        overlayNodes.forEach((node) => node.visible(false))
+
+        const stageCanvas = stage.toCanvas({ pixelRatio: captureDimensions.pixelRatio })
+        const tempCanvas = document.createElement('canvas')
+        tempCanvas.width = stageCanvas.width
+        tempCanvas.height = stageCanvas.height
+        const tempCtx = tempCanvas.getContext('2d')
+
+        if (!tempCtx) return undefined
+
+        tempCtx.fillStyle = 'white'
+        tempCtx.fillRect(0, 0, tempCanvas.width, tempCanvas.height)
+        tempCtx.drawImage(stageCanvas, 0, 0)
+
+        const config = getCapturePreset(preset)
+        return {
+          dataUrl: tempCanvas.toDataURL(config.mimeType, config.quality),
+          width: tempCanvas.width,
+          height: tempCanvas.height,
+        }
+      } catch {
+        return undefined
+      } finally {
+        overlayNodes.forEach((node, index) => node.visible(overlayVisibility[index]))
+      }
+    },
+    getDimensions: () => {
+      // If dimensions haven't been set yet, try to get them from the container
+      if (dimensions.width === 0 || dimensions.height === 0) {
+        if (containerRef.current) {
+          const { clientWidth, clientHeight } = containerRef.current
+          return { width: clientWidth || 800, height: clientHeight || 600 }
+        }
+      }
+      return dimensions
+    },
+    forceRedraw: () => {
+      // Force redraw all layers
+      // console.log('[KonvaCanvas] forceRedraw called')
+      strokeLayerRef.current?.batchDraw()
+      imageLayerRef.current?.batchDraw()
+      aiImageLayerRef.current?.batchDraw()
+      drawingLayerRef.current?.batchDraw()
+      
+      // Also force update stage
+      if (stageRef.current) {
+        stageRef.current.batchDraw()
+      }
+    },
+  }), [dimensions, images, layers])
+
+  // Attach transformer to active layer node when in transform mode (editors only)
+  useEffect(() => {
+    const transformer = transformerRef.current
+    const stage = stageRef.current
+    if (!transformer || !stage) return
+    if (!effectiveCanEdit || selectedTool !== 'transform' || !activeLayerId) {
+      transformer.nodes([])
+      stage.batchDraw()
+      return
+    }
+
+    // Determine node by layer type
+    const activeLayer = layersById.get(activeLayerId)
+    let node: Konva.Node | undefined
+    if (activeLayer?.type === 'paint') {
+      node = paintGroupRefs.current.get(activeLayerId)
+    } else if (activeLayer?.type === 'image') {
+      node = imageNodeRefs.current.get(activeLayerId)
+    } else if (activeLayer?.type === 'ai-image') {
+      node = aiImageNodeRefs.current.get(activeLayerId)
+    }
+    if (node) {
+      transformer.nodes([node])
+      transformer.getLayer()?.batchDraw()
+    } else {
+      transformer.nodes([])
+      stage.batchDraw()
+    }
+  }, [effectiveCanEdit, selectedTool, activeLayerId, layersById, images])
+
+  // Enforce correct layer ordering when layers change
+  useEffect(() => {
+    // Wait a bit for all layers to be rendered
+    const timer = setTimeout(() => {
+      const stage = stageRef.current
+      if (!stage) return
+      stage.batchDraw()
+    }, 100)
+    
+    return () => clearTimeout(timer)
+  }, [layers])
+
+  return (
+    <div 
+      ref={containerRef} 
+      className={`relative w-full h-full transition-all duration-200 ${
+        isDragOver ? 'ring-4 ring-blue-400 ring-opacity-50 bg-blue-50/20' : ''
+      }`}
+      onMouseEnter={() => setIsMouseOverCanvas(true)}
+      onMouseLeave={() => {
+        setIsMouseOverCanvas(false)
+        updateCursorIndicator(null)
+      }}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
+      {/* Drag and drop overlay */}
+      {isDragOver && (
+        <div className="absolute inset-0 bg-blue-500/10 border-4 border-dashed border-blue-400 flex items-center justify-center z-40 pointer-events-none">
+          <div className="bg-white/90 backdrop-blur-sm rounded-lg p-6 text-center shadow-lg">
+            <div className="text-2xl mb-2">📁</div>
+            <div className="text-lg font-semibold text-gray-800">Drop image here</div>
+            <div className="text-sm text-gray-600">PNG, JPG, GIF, WebP • Max 5MB</div>
+          </div>
+        </div>
+      )}
+
+      {/* Upload progress overlay */}
+      {isUploading && (
+        <div className="absolute inset-0 bg-black/50 flex items-center justify-center z-50">
+          <div className="bg-white rounded-lg p-6 text-center shadow-lg">
+            <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-blue-600 mx-auto mb-4"></div>
+            <div className="text-lg font-semibold text-gray-800">Uploading image...</div>
+          </div>
+        </div>
+      )}
+
+      {/* Debug overlay to show layer order */}
+      {process.env.NODE_ENV === 'development' && shouldShowAdminFeatures() && (
+        <div className="absolute top-2 right-2 bg-black/80 text-white text-xs p-2 z-50 rounded">
+          <div className="font-bold mb-1">Layer Render Order:</div>
+          {sortedLayers.map((layer, idx) => (
+              <div key={layer.id} className="flex items-center gap-2">
+                <span className="text-gray-400">{idx}:</span>
+                <span className={layer.type === 'paint' ? 'text-blue-400' : layer.type === 'ai-image' ? 'text-purple-400' : 'text-green-400'}>
+                  {layer.name}
+                </span>
+                <span className="text-gray-500">(order: {layer.order})</span>
+              </div>
+            ))}
+        </div>
+      )}
+      <Stage
+        ref={stageRef}
+        width={dimensions.width}
+        height={dimensions.height}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerLeave={handlePointerLeave}
+        style={{ touchAction: 'none' }}
+      >
+        {/* Content layers render first; transformer should be above them */}
+        {sortedLayers.map((layer) => {
+            if (!layer.visible) return null
+
+            // Paint layer
+            if (layer.type === 'paint') {
+              const paintLayer = paintLayersById.get(layer.id)
+              const plX = paintLayer?.x ?? dimensions.width / 2
+              const plY = paintLayer?.y ?? dimensions.height / 2
+              const plScaleX = paintLayer?.scaleX ?? paintLayer?.scale ?? 1
+              const plScaleY = paintLayer?.scaleY ?? paintLayer?.scale ?? 1
+              const plRotation = paintLayer?.rotation ?? 0
+              const layerStrokes = strokesByLayerId.get(layer.id)
+              const layerPendingStrokes = pendingStrokesByLayerId.get(layer.id)
+              const isCurrentStrokeOnThisPaintLayer =
+                isDrawing &&
+                currentStroke.length > 0 &&
+                ((selectedTool === 'eraser' && layer.id === activeLayerId) ||
+                  (selectedTool === 'brush' &&
+                    (layer.id === activePaintLayerId ||
+                      (!activePaintLayerId && layer.id === activeLayerId))))
+
+              return (
+                <Layer 
+                  key={layer.id} 
+                  ref={strokeLayerRef} 
+                  listening={effectiveCanEdit && selectedTool === 'transform'} 
+                  opacity={layer.opacity}
+                >
+                  <Group
+                    ref={(node) => {
+                      if (node) paintGroupRefs.current.set(layer.id, node)
+                      else paintGroupRefs.current.delete(layer.id)
+                    }}
+                    x={plX}
+                    y={plY}
+                    rotation={plRotation}
+                    scaleX={plScaleX}
+                    scaleY={plScaleY}
+                    draggable={effectiveCanEdit && selectedTool === 'transform'}
+                    dragCursor={"url('/cursors/move.svg') 12 12, grabbing"}
+                    onDragEnd={async (e) => {
+                      if (!effectiveCanEdit) return
+                      const node = e.target as unknown as Konva.Group
+                      await updatePaintLayerTransform({
+                        layerId: layer.id as Id<'paintLayers'>,
+                        x: node.x(),
+                        y: node.y(),
+                      })
+                    }}
+                    onTransformEnd={async (e) => {
+                      if (!effectiveCanEdit) return
+                      const node = e.target as unknown as Konva.Group
+                      const newScaleX = node.scaleX()
+                      const newScaleY = node.scaleY()
+                      const newRotation = node.rotation()
+                      await updatePaintLayerTransform({
+                        layerId: layer.id as Id<'paintLayers'>,
+                        scaleX: newScaleX,
+                        scaleY: newScaleY,
+                        rotation: newRotation,
+                        x: node.x(),
+                        y: node.y(),
+                      })
+                    }}
+                    onTransformStart={() => {
+                      const tr = transformerRef.current
+                      const active = tr?.getActiveAnchor?.()
+                      const isCorner = active === 'top-left' || active === 'top-right' || active === 'bottom-left' || active === 'bottom-right'
+                      tr?.setAttr('keepRatio', !!isCorner)
+                    }}
+                  >
+                  {/* Render confirmed strokes */}
+                  {layerStrokes && layerStrokes.length > 0 && (
+                    <PersistedStrokes strokes={layerStrokes} geometryOptions={strokeGeometryOptions} />
+                  )}
+                  
+                  {/* Render pending strokes (only those targeting this paint layer) */}
+                  {layerPendingStrokes && layerPendingStrokes.length > 0 && (
+                    <PendingLayerStrokes strokes={layerPendingStrokes} geometryOptions={strokeGeometryOptions} />
+                  )}
+                  
+                  {/* Render current stroke being drawn (including eraser) */}
+                  {isCurrentStrokeOnThisPaintLayer && (
+                    colorMode === 'rainbow' && selectedTool === 'brush' && currentStroke.length >= 2 ? (
+                      <RainbowSegmentsPath
+                        idPrefix="live"
+                        name={CAPTURE_OVERLAY_NAME}
+                        points={currentStroke}
+                        size={size}
+                        opacity={opacity}
+                        cacheable={false}
+                      />
+                    ) : (
+                      <Path
+                        name={CAPTURE_OVERLAY_NAME}
+                        data={getStrokePathData({
+                          points: currentStroke,
+                          color,
+                          size,
+                          opacity,
+                          isLive: true,
+                          isEraser: selectedTool === 'eraser',
+                          colorMode: selectedTool === 'eraser' ? 'solid' : colorMode,
+                        }).pathData}
+                        fill={selectedTool === 'eraser' ? '#000000' : color}
+                        opacity={opacity}
+                        listening={false}
+                        perfectDrawEnabled={false}
+                        globalCompositeOperation={selectedTool === 'eraser' ? 'destination-out' : 'source-over'}
+                      />
+                    )
+                  )}
+                  </Group>
+                </Layer>
+              )
+            }
+
+            // Uploaded image layer
+            if (layer.type === 'image') {
+              const image = uploadedImagesById.get(layer.id)
+              const loadedImage = konvaImages.get(layer.id)
+              
+              if (!image || !loadedImage) return null
+              const layerStrokes = strokesByLayerId.get(layer.id)
+              const layerPendingStrokes = pendingStrokesByLayerId.get(layer.id)
+              
+              return (
+                <Layer 
+                  key={layer.id} 
+                  ref={layer.id === uploadedImages[0]?._id ? imageLayerRef : undefined} 
+                  listening={effectiveCanEdit && selectedTool === 'transform'} 
+                  opacity={layer.opacity}
+                >
+                  <Group>
+                    <KonvaImage
+                      id={layer.id}
+                      ref={(node) => {
+                        if (node) imageNodeRefs.current.set(layer.id, node)
+                        else imageNodeRefs.current.delete(layer.id)
+                      }}
+                      image={loadedImage}
+                      x={image.x}
+                      y={image.y}
+                      width={image.width}
+                      height={image.height}
+                      rotation={image.rotation}
+                      scaleX={image.scaleX ?? image.scale}
+                      scaleY={image.scaleY ?? image.scale}
+                      offsetX={image.width / 2}
+                      offsetY={image.height / 2}
+                      draggable={effectiveCanEdit && selectedTool === 'transform'}
+                      dragCursor={"url('/cursors/move.svg') 12 12, grabbing"}
+                      onDragEnd={async (e) => {
+                        if (!effectiveCanEdit) return
+                        const node = e.target
+                        await updateImageTransform(layer.id as Id<"uploadedImages">, {
+                          x: node.x(),
+                          y: node.y(),
+                        })
+                      }}
+                      onTransformEnd={async (e) => {
+                        if (!effectiveCanEdit) return
+                        const node = e.target as Konva.Image
+                        const newScaleX = node.scaleX()
+                        const newScaleY = node.scaleY()
+                        const newRotation = node.rotation()
+                        await updateImageTransform(layer.id as Id<"uploadedImages">, {
+                          scaleX: newScaleX,
+                          scaleY: newScaleY,
+                          rotation: newRotation,
+                          x: node.x(),
+                          y: node.y(),
+                        })
+                      }}
+                      onTransformStart={() => {
+                        const tr = transformerRef.current
+                        const active = tr?.getActiveAnchor?.()
+                        const isCorner = active === 'top-left' || active === 'top-right' || active === 'bottom-left' || active === 'bottom-right'
+                        tr?.setAttr('keepRatio', !!isCorner)
+                      }}
+                    />
+                    
+                    {/* Render persisted strokes for this image layer */}
+                    {layerStrokes && layerStrokes.length > 0 && (
+                      <PersistedStrokes strokes={layerStrokes} geometryOptions={strokeGeometryOptions} />
+                    )}
+                    
+                    {/* Render pending strokes targeting this image layer */}
+                    {layerPendingStrokes && layerPendingStrokes.length > 0 && (
+                      <PendingLayerStrokes strokes={layerPendingStrokes} geometryOptions={strokeGeometryOptions} />
+                    )}
+                    
+                    {/* Render current eraser stroke if erasing this layer */}
+                    {isDrawing && currentStroke.length > 0 && selectedTool === 'eraser' && activeLayerId === layer.id && (
+                      <Path
+                        name={CAPTURE_OVERLAY_NAME}
+                        data={getStrokePathData({
+                          points: currentStroke,
+                          color: '#000000',
+                          size,
+                          opacity: 1,
+                          isLive: true,
+                          isEraser: true,
+                        }).pathData}
+                        fill="#000000"
+                        listening={false}
+                        perfectDrawEnabled={false}
+                        globalCompositeOperation="destination-out"
+                      />
+                    )}
+                    {/* Render current brush stroke if painting this image layer */}
+                    {isDrawing && currentStroke.length > 0 && selectedTool === 'brush' && activeLayerId === layer.id && (
+                      colorMode === 'rainbow' && currentStroke.length >= 2 ? (
+                        <RainbowSegmentsPath
+                          idPrefix={`live-img-${layer.id}`}
+                          name={CAPTURE_OVERLAY_NAME}
+                          points={currentStroke}
+                          size={size}
+                          opacity={opacity}
+                          cacheable={false}
+                        />
+                      ) : (
+                        <Path
+                          name={CAPTURE_OVERLAY_NAME}
+                          data={getStrokePathData({
+                            points: currentStroke,
+                            color,
+                            size,
+                            opacity,
+                            isLive: true,
+                            isEraser: false,
+                            colorMode,
+                          }).pathData}
+                          fill={color}
+                          opacity={opacity}
+                          listening={false}
+                          perfectDrawEnabled={false}
+                          globalCompositeOperation="source-over"
+                        />
+                      )
+                    )}
+                  </Group>
+                </Layer>
+              )
+            }
+
+            // AI-generated image layer
+            if (layer.type === 'ai-image') {
+              const aiImage = aiImagesById.get(layer.id)
+              const loadedImage = konvaImages.get(layer.id)
+              
+              if (!aiImage || !loadedImage) return null
+              const layerStrokes = strokesByLayerId.get(layer.id)
+              const layerPendingStrokes = pendingStrokesByLayerId.get(layer.id)
+              
+              return (
+                <Layer 
+                  key={layer.id} 
+                  ref={layer.id === aiImages[0]?._id ? aiImageLayerRef : undefined} 
+                  listening={effectiveCanEdit && selectedTool === 'transform'} 
+                  opacity={layer.opacity}
+                >
+                  <Group>
+                    <KonvaImage
+                      id={layer.id}
+                      ref={(node) => {
+                        if (node) aiImageNodeRefs.current.set(layer.id, node)
+                        else aiImageNodeRefs.current.delete(layer.id)
+                      }}
+                      image={loadedImage}
+                      x={aiImage.x}
+                      y={aiImage.y}
+                      width={aiImage.width}
+                      height={aiImage.height}
+                      rotation={aiImage.rotation}
+                      scaleX={aiImage.scaleX ?? aiImage.scale}
+                      scaleY={aiImage.scaleY ?? aiImage.scale}
+                      offsetX={aiImage.width / 2}
+                      offsetY={aiImage.height / 2}
+                      draggable={effectiveCanEdit && selectedTool === 'transform'}
+                      dragCursor={"url('/cursors/move.svg') 12 12, grabbing"}
+                      onDragEnd={async (e) => {
+                        if (!effectiveCanEdit) return
+                        const node = e.target
+                        await updateAIImageTransform(layer.id as Id<"aiGeneratedImages">, {
+                          x: node.x(),
+                          y: node.y(),
+                        })
+                      }}
+                      onTransformEnd={async (e) => {
+                        if (!effectiveCanEdit) return
+                        const node = e.target as Konva.Image
+                        const newScaleX = node.scaleX()
+                        const newScaleY = node.scaleY()
+                        const newRotation = node.rotation()
+                        await updateAIImageTransform(layer.id as Id<"aiGeneratedImages">, {
+                          scaleX: newScaleX,
+                          scaleY: newScaleY,
+                          rotation: newRotation,
+                          x: node.x(),
+                          y: node.y(),
+                        })
+                      }}
+                      onTransformStart={() => {
+                        const tr = transformerRef.current
+                        const active = tr?.getActiveAnchor?.()
+                        const isCorner = active === 'top-left' || active === 'top-right' || active === 'bottom-left' || active === 'bottom-right'
+                        tr?.setAttr('keepRatio', !!isCorner)
+                      }}
+                    />
+                    
+                    {/* Render persisted strokes for this AI image layer */}
+                    {layerStrokes && layerStrokes.length > 0 && (
+                      <PersistedStrokes strokes={layerStrokes} geometryOptions={strokeGeometryOptions} />
+                    )}
+                    
+                    {/* Render pending strokes targeting this AI image layer */}
+                    {layerPendingStrokes && layerPendingStrokes.length > 0 && (
+                      <PendingLayerStrokes strokes={layerPendingStrokes} geometryOptions={strokeGeometryOptions} />
+                    )}
+                    
+                    {/* Render current eraser stroke if erasing this layer */}
+                    {isDrawing && currentStroke.length > 0 && selectedTool === 'eraser' && activeLayerId === layer.id && (
+                      <Path
+                        name={CAPTURE_OVERLAY_NAME}
+                        data={getStrokePathData({
+                          points: currentStroke,
+                          color: '#000000',
+                          size,
+                          opacity: 1,
+                          isLive: true,
+                          isEraser: true,
+                        }).pathData}
+                        fill="#000000"
+                        listening={false}
+                        perfectDrawEnabled={false}
+                        globalCompositeOperation="destination-out"
+                      />
+                    )}
+                    {/* Render current brush stroke if painting this AI image layer */}
+                    {isDrawing && currentStroke.length > 0 && selectedTool === 'brush' && activeLayerId === layer.id && (
+                      colorMode === 'rainbow' && currentStroke.length >= 2 ? (
+                        <RainbowSegmentsPath
+                          idPrefix={`live-ai-${layer.id}`}
+                          name={CAPTURE_OVERLAY_NAME}
+                          points={currentStroke}
+                          size={size}
+                          opacity={opacity}
+                          cacheable={false}
+                        />
+                      ) : (
+                        <Path
+                          name={CAPTURE_OVERLAY_NAME}
+                          data={getStrokePathData({
+                            points: currentStroke,
+                            color,
+                            size,
+                            opacity,
+                            isLive: true,
+                            isEraser: false,
+                            colorMode,
+                          }).pathData}
+                          fill={color}
+                          opacity={opacity}
+                          listening={false}
+                          perfectDrawEnabled={false}
+                          globalCompositeOperation="source-over"
+                        />
+                      )
+                    )}
+                  </Group>
+                </Layer>
+              )
+            }
+
+            return null
+          })}
+
+          {/* Drawing layer for live strokes and cursors */}
+          <Layer ref={drawingLayerRef} name={CAPTURE_OVERLAY_NAME} listening={false}>
+            {/* Current stroke being drawn (only for non-eraser tools on non-paint layers) */}
+            {isDrawing && currentStroke.length > 0 && selectedTool === 'brush' && 
+              (() => {
+                const activeLayer = activeLayerId ? layersById.get(activeLayerId) : undefined
+                return !activeLayer || (activeLayer.type !== 'paint' && activeLayer.type !== 'stroke')
+              })() && (
+              <Path
+                data={getStrokePathData({
+                  points: currentStroke,
+                  color,
+                  size,
+                  opacity,
+                  isLive: true,
+                  colorMode,
+                }).pathData}
+                fill={color}
+                opacity={opacity}
+                listening={false}
+                perfectDrawEnabled={false}
+              />
+            )}
+
+            {/* P2P remote strokes */}
+            {isP2PConnected && (
+              <RemoteStrokesLayer
+                liveStore={p2pLiveStore}
+                width={dimensions.width}
+                height={dimensions.height}
+                getStrokePathData={getStrokePathData}
+              />
+            )}
+
+            {/* Remote cursors */}
+            {isP2PConnected && (
+              <RemoteCursorsLayer
+                liveStore={p2pLiveStore}
+                width={dimensions.width}
+                height={dimensions.height}
+                presence={presence}
+              />
+            )}
+
+            {/* Fallback remote cursors from Convex presence when P2P is not connected */}
+            {!isP2PConnected && presence
+              .filter((p) => {
+                // Exclude our own presence record
+                const self = currentUser.id
+                  ? p.userId === currentUser.id
+                  : !!selfPresenceId && p._id === selfPresenceId
+                if (self) return false
+                // Hide cursors that have gone stale (no movement in a while)
+                return Date.now() - p.lastSeen < 15000
+              })
+              .map((p) => (
+                <Group key={p._id} x={p.cursorX} y={p.cursorY} listening={false}>
+                  <Circle
+                    radius={p.isDrawing ? 8 : 5}
+                    fill={p.userColor}
+                    stroke={p.isDrawing ? '#000000' : '#FFFFFF'}
+                    strokeWidth={p.isDrawing ? 2 : 1}
+                    perfectDrawEnabled={false}
+                  />
+                  <Text
+                    text={p.userName}
+                    fontSize={11}
+                    fontStyle="bold"
+                    fill="white"
+                    stroke={p.userColor}
+                    strokeWidth={3}
+                    x={-20}
+                    y={-25}
+                    align="center"
+                    perfectDrawEnabled={false}
+                  />
+                </Group>
+              ))}
+
+            {/* Cursor size indicator — positioned imperatively via cursorGroupRef so pointermove causes zero React re-renders */}
+            {effectiveCanEdit && (selectedTool === 'brush' || selectedTool === 'eraser') && (() => {
+              const activeLayer = activeLayerId ? layersById.get(activeLayerId) : undefined
+              const hiddenLayer = !!activeLayer && activeLayer.visible === false
+              // Mirror the handlePointerDown guard: erasing only works on paint/image/ai-image layers
+              const eraserInvalidLayer = selectedTool === 'eraser' &&
+                (!activeLayer || !['paint', 'image', 'ai-image'].includes(activeLayer.type))
+              const isDisabled = hiddenLayer || eraserInvalidLayer
+              const len = Math.max(12, size)
+              const half = len / 2
+              return (
+                <Group ref={cursorGroupRef} visible={false} listening={false}>
+                  {isDisabled ? (
+                    <Group opacity={0.9} listening={false}>
+                      <Circle radius={len * 0.6} stroke="#ff4d4d" strokeWidth={1} fill="rgba(255,0,0,0.08)" perfectDrawEnabled={false} />
+                      <Line points={[-half, -half, half, half]} stroke="#ff0000" strokeWidth={2} lineCap="round" perfectDrawEnabled={false} />
+                      <Line points={[-half, half, half, -half]} stroke="#ff0000" strokeWidth={2} lineCap="round" perfectDrawEnabled={false} />
+                    </Group>
+                  ) : colorMode === 'rainbow' && selectedTool === 'brush' ? (
+                    <Group listening={false}>
+                      {RAINBOW_CURSOR_ANGLES.map((seg) => (
+                        <Arc
+                          key={seg.index}
+                          angle={30}
+                          rotation={seg.rotation}
+                          innerRadius={size / 2 - 1}
+                          outerRadius={size / 2}
+                          fill={seg.color}
+                          opacity={0.8}
+                          perfectDrawEnabled={false}
+                        />
+                      ))}
+                      <Circle
+                        radius={size / 2 - 1}
+                        fill="rgba(255, 255, 255, 0.1)"
+                        listening={false}
+                        perfectDrawEnabled={false}
+                      />
+                    </Group>
+                  ) : (
+                    <Circle
+                      radius={size / 2}
+                      stroke={selectedTool === 'eraser' ? '#ff0000' : color}
+                      strokeWidth={1}
+                      fill={selectedTool === 'eraser' ? 'rgba(255, 0, 0, 0.1)' : color}
+                      fillOpacity={selectedTool === 'eraser' ? 0.1 : 0.2}
+                      listening={false}
+                      perfectDrawEnabled={false}
+                      opacity={0.8}
+                    />
+                  )}
+                </Group>
+              )
+            })()}
+          </Layer>
+        {/* Shared transformer for transform tool (render on top for hit-testing) */}
+        {selectedTool === 'transform' && (
+          <Layer name={CAPTURE_OVERLAY_NAME}>
+            <Transformer
+              ref={transformerRef}
+              rotateEnabled
+              resizeEnabled
+              padding={12}
+              anchorSize={16}
+              anchorCornerRadius={2}
+              anchorStrokeWidth={2}
+              rotateAnchorOffset={48}
+              // Allow non-uniform by default; enforce uniform only for corner anchors
+              keepRatio={false}
+              enabledAnchors={["top-left","top-right","bottom-left","bottom-right","middle-right","middle-left","top-center","bottom-center"]}
+              boundBoxFunc={(oldBox, newBox) => {
+                const minSize = 10
+                if (Math.abs(newBox.width) < minSize || Math.abs(newBox.height) < minSize) {
+                  return oldBox
+                }
+                // If dragging a corner, enforce uniform scaling and lock motion to the uniform path
+                try {
+                  const tr = transformerRef.current
+                  const active = tr?.getActiveAnchor?.()
+                  const isCorner = active === 'top-left' || active === 'top-right' || active === 'bottom-left' || active === 'bottom-right'
+                  if (isCorner) {
+                    const ow = oldBox.width
+                    const oh = oldBox.height
+                    if (ow === 0 || oh === 0) return oldBox
+                    const sW = newBox.width / ow
+                    const sH = newBox.height / oh
+                    if (!isFinite(sW) || !isFinite(sH)) return oldBox
+                    // Choose magnitude that best matches intent and keep signs from newBox
+                    const mag = Math.max(Math.abs(sW), Math.abs(sH))
+                    const signW = Math.sign(newBox.width) || 1
+                    const signH = Math.sign(newBox.height) || 1
+                    const nw = signW * Math.abs(ow) * mag
+                    const nh = signH * Math.abs(oh) * mag
+                    // Do not override x/y; let Konva keep the opposite corner fixed
+                    return { ...newBox, width: nw, height: nh }
+                  }
+                } catch {}
+                return newBox
+              }}
+            />
+          </Layer>
+        )}
+        </Stage>
+      </div>
+    )
+}
+
+export const KonvaCanvas = memo(forwardRef(KonvaCanvasComponent))
+KonvaCanvas.displayName = 'KonvaCanvas'

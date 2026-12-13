@@ -1,42 +1,43 @@
 # Repository Guidelines
 
 ## Project Structure & Modules
-- `src/`: React + TypeScript app (TanStack Start + Vite).
-  - `routes/`: File-based routes (`__root.tsx`, `index.tsx`, etc.).
-  - `components/`, `hooks/`, `lib/`, `utils/`, `styles/`: UI, state, helpers, and CSS.
-- `convex/`: Convex backend functions, schema, and migrations.
-- `public/`: Static assets served as-is.
-- `docs/`: Project docs and reference material.
-- Config: `vite.config.ts`, `tsconfig.json`, `tailwind.config.js`, `.env.example`.
+- `src/`: Laravel for Rust backend (`laravel-rust` v0.3.0, Axum + Tokio + Inertia v3 + Reverb).
+  - `app.rs`, `lib.rs`, `main.rs`, `testing.rs`: Application bootstrap and test harness.
+  - `config/`: Typed configuration (`database.rs`, `cors.rs`, `services.rs`).
+  - `models/`: Database models & camelCase client DTOs (`User`, `PaintingSession`, `PaintLayer`, `Stroke`, `UploadedImage`, `AiGeneratedImage`, `ImageUploadIntent`, `UserPresence`, `LiveStroke`, `WebrtcSignal`, `ViewerState`, `AiGeneration`, `ImageMerge`, `BackgroundRemoval`, `TokenTransaction`, `PolarPurchase`, `UserPrompt`).
+  - `actions/`: Domain services & atomic workflows (`session_access.rs`, `tokens.rs`, `strokes.rs`, `layers.rs`, `storage_lifecycle.rs`, `ai_operations.rs`, `polar.rs`).
+  - `services/`: External API clients & validation (`image_validation.rs`, `replicate.rs`, `gemini.rs`).
+  - `http/`: Middleware (`HandleInertiaRequests`, `SecurityHeaders`) and HTTP handlers (`painting`, `social`, `sessions`, `strokes`, `paint_layers`, `images`, `presence`, `live_strokes`, `webrtc`, `viewer_acks`, `ai`, `billing`).
+  - `routes/`: `web.rs`, `api.rs`, `channels.rs` (Reverb channel authorization).
+  - `events/`, `listeners/`, `console/`: Reverb broadcasts and scheduled maintenance tasks.
+- `database/migrations/`: Typed Rust schema migrations (SQLite default for dev/test, PostgreSQL ready for production).
+- `resources/`: Frontend assets.
+  - `views/app.html`: Inertia root document.
+  - `css/app.css`: Tailwind CSS v4 styles.
+  - `js/`: React 19 + TypeScript + Inertia v3 + Konva.js + Laravel Echo (Reverb) frontend (`pages/`, `components/`, `context/`, `hooks/`, `lib/`, `utils/`).
+- `tests/`: Laravel Rust HTTP feature and domain integration tests (`#[laravel::test]`).
+- `public/`: Static assets and Vite Plus production builds (`public/build/`).
+- `storage/`: Runtime storage (SQLite database, logs, local public disk blobs — gitignored).
 
 ## Build, Test, and Development
-- `pnpm dev`: Run app + Convex locally (Vite on port 3000).
-- `pnpm dev:cloud`: App + Convex against Convex prod.
-- `pnpm dev:prod-db`: App with `VITE_CONVEX_URL` pointing to prod Convex; no local Convex.
-- `pnpm build`: Production build (SSR via Nitro/TanStack Start).
-- `pnpm start`: Start built server from `.output/`.
+- `laravel dev` (or `cargo run -- serve` + `npm run dev` + `cargo run -- reverb:start`): Local full-stack development.
+- `cargo run -- migrate`: Apply database migrations.
+- `cargo test`: Run full Rust feature & domain integration test suite (isolated in-memory SQLite per test).
+- `cargo clippy --all-targets`: Lint Rust backend and tests.
+- `npm run types:check`: TypeScript type check.
+- `npm run test:run`: Run frontend Vitest unit tests (`vp test run`).
+- `npm run build`: Production Vite Plus asset build (`public/build/manifest.json`).
+- `cargo build --release`: Production Rust binary.
 
-Environment: copy `.env.example` to `.env.local` and fill Convex and other keys. For local Convex, run commands above; for cloud, ensure your Convex deployment is configured.
+Environment: copy `.env.example` to `.env`, generate an `APP_KEY` (`cargo run -- key:generate`), and fill Google OAuth, Replicate/Gemini, Polar, and Reverb keys as needed.
 
 ## Coding Style & Naming
-- Language: TypeScript, React function components, hooks-first.
-- Files: `PascalCase.tsx` for components, `camelCase.ts` for utilities, route files in `src/routes/`.
-- Indentation: 2 spaces; keep lines focused and small components preferred.
-- Styling: Tailwind CSS (v4). Prefer utility-first; use `clsx`/`tailwind-merge` where needed.
-- Routing: Use TanStack Router conventions from `src/router.tsx` and `src/routes/*`.
-
-## Testing Guidelines
-- No formal test runner is configured yet. If adding tests:
-  - Unit: Vitest + React Testing Library (suggested patterns: `*.test.ts(x)`).
-  - E2E: Playwright for core flows (export, layers, P2P session join).
-  - Place tests near sources or under `src/__tests__/`.
-
-## Commit & Pull Requests
-- Commits: imperative, concise, present tense. Example: `components: improve Konva drag handles`.
-- Group related changes; avoid mixing Convex schema and UI refactors in one commit.
-- PRs: include summary, linked issues, test plan (commands and steps), screenshots/GIFs for UI, and note any Convex schema/migration changes.
+- Rust: Idiomatic `laravel-rust` conventions (see `.agents/skills/` and bundled crate docs). Keep `[lib] name = "app"` in `Cargo.toml`.
+- Frontend: TypeScript, React 19 function components, hooks-first, Tailwind CSS v4, Inertia v3 pages in `resources/js/pages/`.
+- Indentation: 4 spaces for Rust (`rustfmt`), 2 spaces for TypeScript/TSX.
 
 ## Security & Configuration
-- Never commit secrets; use `.env.local`.
-- Convex: changing schema/migrations requires coordination and clear PR notes.
-- Authentication: Better Auth config must align across app and Convex (SITE_URL, BETTER_AUTH_SECRET on the deployment).
+- Never commit secrets; `.env` is gitignored.
+- Enforce `guestOwnerKey` / `editKey` / `isPublic` separation on every session endpoint via `actions::session_access`.
+- Validate uploaded image bytes server-side (magic headers, dimensions, size cap) and bind blobs to single-use intents.
+- Verify Polar webhooks via Standard Webhooks HMAC-SHA256 before crediting tokens idempotently.

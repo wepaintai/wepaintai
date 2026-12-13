@@ -1,29 +1,26 @@
-# Dependencies
-node_modules/
+# Rust
+/target
+Cargo.lock
 
-# Env
-.env
-.env.local
-.env.development
-.env.test
-.env.production
-.env.staging
+# Node
+/node_modules
+/public/build
+/public/hot
+/bootstrap/ssr
 
-# Self-hosting secrets (examples are committed, real files are not)
-selfhost/.env
-selfhost/.env.convex
-selfhost/preview/config.env
+# Environment & local state
+/.env
+/.env.local
+/.env.testing
+/storage/app/database.sqlite*
+/storage/app/private/*
+/storage/app/public/*
+!/storage/app/private/.gitignore
+!/storage/app/public/.gitignore
+/storage/logs/*.log
 
-# System Files
+# OS / Editor
 .DS_Store
-Thumbs.db
-
-# Vercel
-.vercel
-
-# Build artifacts
-.vite/
-dist/
-.output/
-.tanstack/
-.nitro/
+*.swp
+.idea
+.vscode
