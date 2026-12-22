@@ -1,4 +1,5 @@
-import { defineMiddleware, getRequestHost, redirect, setResponseHeader } from 'nitro/h3'
+import { defineMiddleware, getRequestHost, setResponseHeader } from 'nitro/h3'
+import { parseHost } from '../../src/lib/authProxy'
 
 /**
  * Baseline browser security headers for every response. The
@@ -6,7 +7,7 @@ import { defineMiddleware, getRequestHost, redirect, setResponseHeader } from 'n
  * nonce, so it is sent with SSR HTML from the root route's `headers` instead
  * (src/routes/__root.tsx). Browsers ignore HSTS on plain-http localhost.
  */
-const SECURITY_HEADERS: Readonly<Record<string, string>> = {
+export const SECURITY_HEADERS: Readonly<Record<string, string>> = {
   'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
@@ -14,13 +15,15 @@ const SECURITY_HEADERS: Readonly<Record<string, string>> = {
   'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), payment=()',
 }
 
+const CANONICAL_REDIRECT_HOSTS = new Set(['wepaint.ai', 'www.wepaint.ai'])
+
 /**
  * h3 merges headers set on the event only into 2xx Responses, so non-2xx
- * Responses (404 pages, auth redirects, 413s, upstream auth errors) get the
- * headers added here directly. Proxied `fetch` Responses have immutable
- * headers and are re-wrapped.
+ * Responses (404 pages, 308 canonical redirects, auth redirects, 413s,
+ * upstream auth errors) get the headers added here directly. Proxied `fetch`
+ * Responses have immutable headers and are re-wrapped.
  */
-function withSecurityHeaders(response: Response): Response {
+export function withSecurityHeaders(response: Response): Response {
   const missing = Object.entries(SECURITY_HEADERS).filter(
     ([name]) => !response.headers.has(name),
   )
@@ -41,8 +44,9 @@ function withSecurityHeaders(response: Response): Response {
 
 /**
  * 1. Redirect the apex / www domains to the canonical app host using 308
- *    (preserving HTTP method/body). The apex is not a trusted auth origin, and
- *    its host-only OAuth session cookie would land on the wrong host anyway.
+ *    (preserving HTTP method/body) with all baseline security headers attached.
+ *    Uses the request Host header (never arbitrary client X-Forwarded-Host),
+ *    normalized with `parseHost()`.
  * 2. Attach the security headers above to all responses.
  */
 export default defineMiddleware(async (event, next) => {
@@ -50,13 +54,20 @@ export default defineMiddleware(async (event, next) => {
     setResponseHeader(event, name, value)
   }
 
-  const rawHost = getRequestHost(event, { xForwardedHost: true })
-  const host = rawHost.toLowerCase().replace(/:\d+$/, '')
-  if (host === 'wepaint.ai' || host === 'www.wepaint.ai') {
+  const rawHost = getRequestHost(event, { xForwardedHost: false })
+  const parsedHost = parseHost(rawHost)
+  if (parsedHost && CANONICAL_REDIRECT_HOSTS.has(parsedHost.hostname)) {
     const url = new URL(event.req.url)
-    return redirect(`https://app.wepaint.ai${url.pathname}${url.search}`, 308)
+    return withSecurityHeaders(
+      new Response(null, {
+        status: 308,
+        headers: {
+          Location: `https://app.wepaint.ai${url.pathname}${url.search}`,
+        },
+      }),
+    )
   }
 
   const result = await next()
-  return result instanceof Response && !result.ok ? withSecurityHeaders(result) : result
+  return result instanceof Response ? withSecurityHeaders(result) : result
 })

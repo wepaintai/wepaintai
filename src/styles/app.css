@@ -57,16 +57,29 @@
   }
 }
 
-/* Custom styles for the painting app */
+/* Custom styles for the painting app.
+ * Keep overflow scrollable at the document root so routes like /login and 404
+ * can scroll on short viewports; PaintingView scopes overflow-hidden to the
+ * canvas viewport container. */
 html, body {
   height: 100%;
   margin: 0;
   padding: 0;
-  overflow: hidden;
 }
 
 #root {
   height: 100%;
+}
+
+/* Transparency checkerboard pattern (used in BackgroundRemovalModal) */
+.bg-checkered {
+  background-image:
+    linear-gradient(45deg, #333 25%, transparent 25%),
+    linear-gradient(-45deg, #333 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #333 75%),
+    linear-gradient(-45deg, transparent 75%, #333 75%);
+  background-size: 20px 20px;
+  background-position: 0 0, 0 10px, 10px -10px, -10px 0px;
 }
 
 /* Canvas styles */
@@ -97,12 +110,20 @@ canvas {
 .slider {
   -webkit-appearance: none;
   appearance: none;
-  background: transparent;
+  background: #e5e7eb;
+  height: 8px;
+  border-radius: 4px;
   cursor: pointer;
 }
 
+.slider::-webkit-slider-runnable-track {
+  background: transparent;
+  height: 8px;
+  border-radius: 4px;
+}
+
 .slider::-webkit-slider-track {
-  background: #e5e7eb;
+  background: transparent;
   height: 8px;
   border-radius: 4px;
 }
@@ -113,13 +134,14 @@ canvas {
   background: #3b82f6;
   height: 20px;
   width: 20px;
+  margin-top: -6px;
   border-radius: 50%;
   cursor: pointer;
   box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
 }
 
 .slider::-moz-range-track {
-  background: #e5e7eb;
+  background: transparent;
   height: 8px;
   border-radius: 4px;
   border: none;

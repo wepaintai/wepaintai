@@ -1,6 +1,9 @@
 import React from 'react'
 import { Loader2 } from 'lucide-react'
 import { authClient } from '../lib/auth-client'
+import { buildSafeCallbackURL } from '../lib/authProxy'
+
+export { buildSafeCallbackURL }
 
 function GoogleLogo() {
   return (
@@ -27,7 +30,20 @@ function GoogleLogo() {
 
 // If the browser hasn't navigated to Google within this window (popup/redirect
 // blocked, network stall), give up on the spinner and let the user retry.
-const REDIRECT_TIMEOUT_MS = 15_000
+export const OAUTH_REDIRECT_TIMEOUT_MS = 15_000
+
+/**
+ * Shared safe Google OAuth initiator. Always sends an absolute same-origin
+ * callback URL with fragments (`#edit=...`) and auth-loop paths stripped.
+ */
+export async function startGoogleSignIn(callbackURL?: string) {
+  const redirectTo = buildSafeCallbackURL(callbackURL)
+  return authClient.signIn.social({
+    provider: 'google',
+    callbackURL: redirectTo,
+    errorCallbackURL: redirectTo,
+  })
+}
 
 /**
  * The only way to sign in / sign up: Google OAuth.
@@ -73,19 +89,9 @@ export function GoogleSignInButton({ callbackURL }: { callbackURL?: string }) {
       setError(
         "Couldn't reach Google. Check your connection and pop-up blocker, then try again."
       )
-    }, REDIRECT_TIMEOUT_MS)
+    }, OAUTH_REDIRECT_TIMEOUT_MS)
     try {
-      // An absolute URL preserves the frontend host through the deployment's
-      // fixed Google callback (app.wepaint.ai or a preview-auth slot).
-      const redirectTo = new URL(
-        callbackURL ?? '/',
-        window.location.origin,
-      ).toString()
-      const result = await authClient.signIn.social({
-        provider: 'google',
-        callbackURL: redirectTo,
-        errorCallbackURL: redirectTo,
-      })
+      const result = await startGoogleSignIn(callbackURL)
       if (result.error) {
         window.clearTimeout(redirectTimeoutRef.current)
         setError(result.error.message || 'Sign-in failed. Please try again.')
@@ -95,7 +101,9 @@ export function GoogleSignInButton({ callbackURL }: { callbackURL?: string }) {
       // until then, with the timeout above as the safety net.
     } catch (err) {
       window.clearTimeout(redirectTimeoutRef.current)
-      console.error('[GoogleSignInButton] Error:', err)
+      if (import.meta.env.DEV) {
+        console.error('[GoogleSignInButton] Error:', err)
+      }
       setError('Sign-in failed. Please try again.')
       setSubmitting(false)
     }
@@ -112,7 +120,11 @@ export function GoogleSignInButton({ callbackURL }: { callbackURL?: string }) {
         {submitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <GoogleLogo />}
         Continue with Google
       </button>
-      {error && <p className="text-sm text-red-400 text-center">{error}</p>}
+      {error && (
+        <p role="alert" className="text-sm text-red-400 text-center">
+          {error}
+        </p>
+      )}
     </div>
   )
 }

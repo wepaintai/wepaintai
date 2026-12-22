@@ -158,6 +158,7 @@ vi.mock('../lib/presenceClient', () => ({
     if (value) presenceState.self.set(sessionId, value)
     else presenceState.self.delete(sessionId)
   },
+  subscribePresenceAuth: () => () => {},
   useSelfPresenceId: (sessionId: string | null | undefined) =>
     sessionId ? presenceState.self.get(sessionId)?.presenceId : undefined,
 }))
@@ -241,7 +242,6 @@ const SESSION_QUERIES = [
   api.strokes.getSessionStrokes,
   api.presence.getSessionPresence,
   api.strokes.getUndoRedoAvailability,
-  api.viewerAcks.getViewerState,
   api.images.getSessionImages,
   api.paintLayers.getPaintLayers,
 ].map(fnKey)
@@ -323,7 +323,6 @@ function seedSession(role: Role) {
     canUndo: false,
     canRedo: false,
   })
-  queryResponseMap.set(fnKey(api.viewerAcks.getViewerState), null)
   // Empty paint-layer list: editors must ensure the default layer on mount.
   queryResponseMap.set(fnKey(api.paintLayers.getPaintLayers), [])
   // Two image layers so the Layers tab has owner-deletable rows.
@@ -743,11 +742,8 @@ describe('PaintingView (real editor tree) wires PaintingEditorContext per role',
 
     await unmountPaintingView()
 
-    // Leaving the session (presence + viewer state) is authorized by the edit link too
+    // Leaving the session (presence) is authorized by the edit link too
     expect(mutationArgs(api.presence.leaveSession)).toEqual([
-      expect.objectContaining({ sessionId: SESSION_ID, editKey: EDIT_KEY }),
-    ])
-    expect(mutationArgs(api.viewerAcks.removeViewerState)).toEqual([
       expect.objectContaining({ sessionId: SESSION_ID, editKey: EDIT_KEY }),
     ])
 
@@ -785,4 +781,136 @@ describe('PaintingView (real editor tree) wires PaintingEditorContext per role',
     expect(byLabel('Delete layer')).toHaveLength(0)
     expect(writeCalls()).toEqual([])
   }, 60_000)
+
+  test('Cmd+Shift+Z triggers Redo and open modals block canvas shortcuts and close on Escape', async () => {
+    seedSession('user-owner')
+    queryResponseMap.set(fnKey(api.strokes.getUndoRedoAvailability), {
+      canUndo: true,
+      canRedo: true,
+    })
+
+    await mountPaintingView(`/?session=${SESSION_ID}`)
+
+    // Cmd+Shift+Z delivers uppercase 'Z' in browsers
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'Z',
+          metaKey: true,
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      )
+    })
+    await flush()
+    expect(mutationArgs(api.strokes.restoreLastDeletedStroke)).toHaveLength(1)
+
+    // Open purchase modal and advance past the 100ms mutation rate-limit window
+    await click(document.querySelector('[data-token-buy-more]')!)
+    expect(document.querySelector('[role="dialog"][aria-modal="true"]')).toBeTruthy()
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200)
+    })
+
+    // Canvas shortcuts must be blocked while any modal is open
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'z',
+          metaKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      )
+    })
+    await flush()
+    expect(mutationArgs(api.strokes.removeLastStroke)).toHaveLength(0)
+
+    // Escape closes a dismissible modal
+    await act(async () => {
+      document.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'Escape',
+          bubbles: true,
+          cancelable: true,
+        }),
+      )
+    })
+    await flush()
+    expect(document.querySelector('[role="dialog"][aria-modal="true"]')).toBeNull()
+  })
+
+  test('creating a paint layer picks "Layer 2" instead of skipping from "Layer 1" to "Layer 3"', async () => {
+    seedSession('user-owner')
+    queryResponseMap.set(fnKey(api.paintLayers.getPaintLayers), [
+      {
+        _id: 'paint_1',
+        _creationTime: 1,
+        sessionId: SESSION_ID,
+        name: 'Layer 1',
+        layerOrder: 0,
+        visible: true,
+        opacity: 1,
+      },
+    ])
+
+    await mountPaintingView(`/?session=${SESSION_ID}`)
+    await openLayersTab()
+    await click(byLabel('Add new paint layer')[0])
+
+    expect(mutationArgs(api.paintLayers.createPaintLayer)).toEqual([
+      expect.objectContaining({ sessionId: SESSION_ID, name: 'Layer 2' }),
+    ])
+  })
+
+  test('preserves saved detachedTabs in localStorage across StrictMode mount', async () => {
+    seedSession('user-owner')
+    const savedTabs = { ai: { x: 320, y: 180 } }
+    window.localStorage.setItem('wepaint.detachedTabs', JSON.stringify(savedTabs))
+
+    await mountPaintingView(`/?session=${SESSION_ID}`)
+
+    expect(JSON.parse(window.localStorage.getItem('wepaint.detachedTabs')!)).toEqual(savedTabs)
+  })
+
+  test('disables editing controls while session access is still loading (no brief flash)', async () => {
+    seedSession('viewer')
+    queryResponseMap.set(fnKey(api.paintingSessions.getSession), undefined)
+
+    await mountPaintingView(`/?session=${SESSION_ID}`)
+
+    expect(document.querySelector('[role="tablist"]')).toBeTruthy()
+    expect(document.querySelector('[role="tabpanel"]')).toBeTruthy()
+    expect((byLabel('Select brush tool')[0] as HTMLButtonElement).disabled).toBe(true)
+    expect(byLabel('Clear Canvas')).toHaveLength(0)
+    expect((byLabel('Only the owner can clear the canvas')[0] as HTMLButtonElement).disabled).toBe(
+      true,
+    )
+  })
+
+  test('Layers tab uses accessible sibling buttons, labeled opacity slider, and target-index reordering', async () => {
+    seedSession('user-owner')
+
+    await mountPaintingView(`/?session=${SESSION_ID}`)
+    await openLayersTab()
+
+    // Ensure no nested <button> inside another <button>
+    for (const btn of Array.from(document.querySelectorAll('button'))) {
+      expect(btn.parentElement?.closest('button')).toBeNull()
+    }
+
+    // Opening opacity reveals a labeled range slider
+    await click(byLabel('Adjust opacity')[0])
+    const opacitySlider = document.querySelector<HTMLInputElement>(
+      'input[type="range"][aria-label$="opacity"]',
+    )
+    expect(opacitySlider).toBeTruthy()
+
+    // Moving top layer (ai_1, order 2 at visual index 0 of 2) down sends ascending index 0 (not order - 1 = 1)
+    await click(byLabel('Move layer down')[0])
+    expect(mutationArgs(api.layers.reorderLayer)).toEqual([
+      expect.objectContaining({ sessionId: SESSION_ID, layerId: 'ai_1', newOrder: 0 }),
+    ])
+  })
 })

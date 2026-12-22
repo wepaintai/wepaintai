@@ -1,6 +1,7 @@
 import { Suspense, lazy } from 'react'
 import { createFileRoute } from '@tanstack/react-router'
 import { PaintingView } from '../components/PaintingView'
+import { ErrorBoundary } from '../components/ErrorBoundary'
 
 const SHOW_AUTH_DEBUG =
   !import.meta.env.PROD && import.meta.env.VITE_AUTH_DISABLED !== 'true'
@@ -18,9 +19,11 @@ function RouteComponent() {
     <>
       <PaintingView />
       {AuthDebug && (
-        <Suspense fallback={null}>
-          <AuthDebug />
-        </Suspense>
+        <ErrorBoundary fallback={null} label="AuthDebug">
+          <Suspense fallback={null}>
+            <AuthDebug />
+          </Suspense>
+        </ErrorBoundary>
       )}
     </>
   )
