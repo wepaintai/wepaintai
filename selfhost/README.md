@@ -36,7 +36,7 @@ cloudflared and verify `https://app.YOUR_DOMAIN/` and
   compose services use `restart: unless-stopped`, so they come back on their
   own once the Docker engine is running. After any reboot, check
   `docker ps` shows `selfhost-backend-1` healthy.
-- Node via nvm, pnpm via corepack (already set up if you can `pnpm build`)
+- Node.js 22+ (`>=22.12.0`, via Homebrew or nvm) and pnpm via Corepack (already set up if you can `corepack pnpm build`)
 - A domain on Cloudflare
 - `brew install cloudflared`
 
@@ -72,8 +72,9 @@ pnpm deploy:convex
 Set backend environment variables (dashboard → Settings → Environment
 Variables, or `pnpm exec convex env set --env-file selfhost/.env.convex KEY value`):
 
-- `REPLICATE_API_TOKEN`, `REPLICATE_MODEL_VERSION`, `REPLICATE_TIMEOUT_SECONDS`
-- `GEMINI_API_KEY`
+- `BETTER_AUTH_SECRET`, `SITE_URL`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`
+- `REPLICATE_API_TOKEN`, `REPLICATE_MODEL_VERSION`, `REPLICATE_TIMEOUT_SECONDS` (optional overrides: `REPLICATE_BG_REMOVAL_VERSION`, `REPLICATE_IMAGE_MERGER_VERSION`, `REPLICATE_POLL_INTERVAL_MS`)
+- `GEMINI_API_KEY` (optional: `GEMINI_MODEL`)
 - `POLAR_API_KEY`, `POLAR_WEBHOOK_SECRET`, `POLAR_PRODUCT_ID_50`,
   `POLAR_PRODUCT_ID_125`, `POLAR_API_BASE_URL`
 
@@ -116,25 +117,41 @@ VITE_CONVEX_SITE_URL=https://convex-site.YOUR_DOMAIN
 ```
 
 ```bash
-pnpm build
+corepack pnpm build
+mkdir -p ~/Library/Logs/wepaintai
 sed "s|/Users/YOUR_USER|$HOME|g" selfhost/launchd/com.wepaintai.app.plist \
   > ~/Library/LaunchAgents/com.wepaintai.app.plist
-launchctl load ~/Library/LaunchAgents/com.wepaintai.app.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.wepaintai.app.plist
 ```
 
-Logs: `/tmp/wepaintai-app.log`. Redeploy after changes:
-`pnpm build && launchctl kickstart -k gui/$(id -u)/com.wepaintai.app`.
+Migrating an existing LaunchAgent to pick up updated plist settings (such as the
+`~/Library/Logs/wepaintai/` log path):
+
+```bash
+mkdir -p ~/Library/Logs/wepaintai
+launchctl bootout gui/$(id -u)/com.wepaintai.app 2>/dev/null || true
+sed "s|/Users/YOUR_USER|$HOME|g" selfhost/launchd/com.wepaintai.app.plist \
+  > ~/Library/LaunchAgents/com.wepaintai.app.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.wepaintai.app.plist
+```
+
+Logs: `~/Library/Logs/wepaintai/app.log`. Redeploy after changes:
+`corepack pnpm build && launchctl kickstart -k gui/$(id -u)/com.wepaintai.app`.
 
 ## 7. Nightly backups
 
 ```bash
+mkdir -p ~/Library/Logs/wepaintai
+launchctl bootout gui/$(id -u)/com.wepaintai.backup 2>/dev/null || true
 sed "s|/Users/YOUR_USER|$HOME|g" selfhost/launchd/com.wepaintai.backup.plist \
   > ~/Library/LaunchAgents/com.wepaintai.backup.plist
-launchctl load ~/Library/LaunchAgents/com.wepaintai.backup.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.wepaintai.backup.plist
 ```
 
 Exports (tables + file storage) land in `~/Backups/wepaintai/selfhosted/`
-at 03:30 nightly, keeping the last 14. Test manually: `selfhost/bin/backup.sh`.
+at 03:30 nightly (owner-only permissions via `umask 077`, verified with
+`unzip -tq` before publishing, and guarded by a lock against overlapping
+runs), keeping the last 14. Test manually: `selfhost/bin/backup.sh`.
 Keep an offsite copy of this directory (iCloud/Backblaze/etc.).
 
 `backup.sh` defaults to the checkout at `~/apps/wepaintai` (override with
@@ -147,7 +164,7 @@ is silent. At least weekly (and after every reboot or deploy):
 
 ```bash
 ls -lt ~/Backups/wepaintai/selfhosted | head -3   # newest zip is from last night
-tail -20 /tmp/wepaintai-backup.log                # ends with "Backup complete"
+tail -20 ~/Library/Logs/wepaintai/backup.log      # ends with "Backup complete"
 unzip -tq "$(ls -t ~/Backups/wepaintai/selfhosted/*.zip | head -1)"
 ```
 

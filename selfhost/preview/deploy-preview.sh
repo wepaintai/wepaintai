@@ -11,6 +11,7 @@
 # Building it still executes PR code (Vite/Convex config) as the runner user;
 # see README.md "Security invariants" for the residual risk.
 set -euo pipefail
+umask 077
 export PATH="/usr/local/bin:/opt/homebrew/bin:$PATH"
 export COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 
@@ -158,7 +159,6 @@ cleanup_failed_new_slot() {
 trap cleanup_failed_new_slot EXIT
 
 if [ "$new_slot" = "true" ]; then
-  umask 077
   instance_secret="$(openssl rand -hex 32)"
   auth_secret="$(openssl rand -hex 32)"
   convex_image="${PREVIEW_CONVEX_IMAGE:-}"
@@ -333,6 +333,7 @@ cat > "$PLIST" <<EOF
 	<dict>
 		<key>PORT</key><string>$FRONTEND_PORT</string>
 		<key>HOST</key><string>127.0.0.1</string>
+		<key>NITRO_HOST</key><string>127.0.0.1</string>
 	</dict>
 	<key>WorkingDirectory</key><string>$DEST</string>
 	<key>StandardOutPath</key><string>$ROOT/logs/pr-$PR.log</string>

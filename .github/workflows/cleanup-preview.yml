@@ -14,7 +14,7 @@ jobs:
   cleanup:
     if: >-
       github.event.pull_request.head.repo.full_name == github.repository &&
-      github.actor != 'dependabot[bot]'
+      github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: [self-hosted, mini]
     steps:
       - name: Reset workspace
@@ -49,14 +49,22 @@ jobs:
           echo "slot=${SLOT:-none}" >> "$GITHUB_OUTPUT"
 
       - name: Start the oldest open queued preview
-        if: steps.remove.outputs.slot != 'none'
+        if: steps.remove.outputs.slot != 'none' && vars.PREVIEWS_ENABLED == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           export PATH="/usr/local/bin:/opt/homebrew/bin:$PATH"
           QUEUE="$HOME/apps/wepaintai-previews/queue"
           [ -d "$QUEUE" ] || exit 0
-          for NEXT_FILE in $(find "$QUEUE" -type f -name 'pr-*' -print0 | xargs -0 stat -f '%m %N' 2>/dev/null | sort -n | cut -d' ' -f2-); do
+          list_queue() {
+            if [ -x /usr/bin/stat ] && /usr/bin/stat -f '%m' "$QUEUE" >/dev/null 2>&1; then
+              find "$QUEUE" -type f -name 'pr-*' -exec /usr/bin/stat -f '%m %N' {} + 2>/dev/null
+            else
+              find "$QUEUE" -type f -name 'pr-*' -exec stat -c '%Y %n' {} + 2>/dev/null
+            fi
+          }
+          while IFS= read -r NEXT_FILE; do
+            [ -n "$NEXT_FILE" ] || continue
             NEXT_PR="${NEXT_FILE##*/pr-}"
             case "$NEXT_PR" in
               ''|0|*[!0-9]*) rm -f "$NEXT_FILE"; continue ;;
@@ -68,4 +76,4 @@ jobs:
             fi
             gh workflow run deploy-preview.yml -f pr="$NEXT_PR"
             break
-          done
+          done < <(list_queue | sort -n | cut -d' ' -f2-)

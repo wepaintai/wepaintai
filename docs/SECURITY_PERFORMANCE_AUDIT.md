@@ -1,6 +1,6 @@
 # Security, Performance, and Quality Improvement Backlog
 
-Last reviewed: 2026-11-22
+Last reviewed: 2026-12-22
 
 This document tracks the repository audit findings so work can continue across separate Codex sessions. Update the status, notes, and verification fields as each item progresses.
 
@@ -279,9 +279,9 @@ This document tracks the repository audit findings so work can continue across s
 
 ### AUD-011: Bound and validate all untrusted inputs
 
-- Status: TODO
+- Status: DONE
 - Area: Abuse prevention
-- Files: All public functions under `convex/`
+- Files: All public functions under `convex/` (`strokes.ts`, `layers.ts`, `paintLayers.ts`, `images.ts`, `paintingSessions.ts`, `presence.ts`, `userPrompts.ts`, `viewerAcks.ts`, `webrtc.ts`, `replicate.ts`, `aiOperations.ts`, `polarWebhook.ts`)
 - Problem: Names, prompts, point arrays, dimensions, transforms, viewer IDs, peer IDs, WebRTC payloads, history arrays, and numeric values are largely unbounded.
 - Required changes:
   - Define shared maximums and validation helpers.
@@ -292,16 +292,18 @@ This document tracks the repository audit findings so work can continue across s
   - Oversized payloads fail before database/provider work.
   - Stored numeric values are finite and within documented bounds.
   - Abuse tests cover storage, mutation frequency, and large payloads.
-- Verification: Not run
-- Notes:
+- Verification: `corepack pnpm test:run convex/` PASS (207 tests across 14 files, including bounds/finite/rate-limit coverage in `strokes.test.ts`, `paintingSessions.test.ts`, `presence.test.ts`, `webrtc.test.ts`, `images.test.ts`, `aiOperations.test.ts`, `polar.test.ts`).
+- Notes: Completed 2026-12-22. Bounded stroke points (15,000), brush sizes (0–2000), finite coordinates/transforms/opacities across paint/image/AI layers, session/layer names, prompt lengths & history limits, upload/checkout/signal rate caps, Polar webhook 256 KB body limit, AI input image binary header & 10 MiB cap, and per-user active AI concurrency cap (indexed via `by_user_status_created`).
 
 ### AUD-012: Protect WebRTC peer identity and signaling
 
-- Status: TODO
+- Status: DONE
 - Area: Collaboration security
 - Files:
   - `convex/webrtc.ts`
+  - `convex/webrtc.test.ts`
   - `src/lib/webrtc/P2PManager.ts`
+  - `src/hooks/useP2PPainting.ts`
 - Problem: Peer IDs are client-controlled and not bound to a caller. A session participant can potentially read or delete another peer's signals or impersonate a sender.
 - Required changes:
   - Issue or register peer identities per authorized connection.
@@ -310,8 +312,8 @@ This document tracks the repository audit findings so work can continue across s
 - Acceptance criteria:
   - One peer cannot retrieve or delete another peer's signaling queue.
   - Sender identity cannot be forged.
-- Verification: Not run
-- Notes:
+- Verification: `convex/webrtc.test.ts`, `src/lib/webrtc/P2PManager.test.ts`, `src/hooks/useP2PPainting.test.ts`, `src/context/PaintingEditorContext.test.ts` PASS.
+- Notes: Completed 2026-12-22. Bound `joinP2PSession`, `leaveP2PSession`, `sendSignal`, `getSignals`, and `deleteSignals` to server-derived caller identity (`user._id` for signed-in callers; reject impersonated `peerId`/`fromPeerId`; `getSignals` returns `[]` on mismatch). Enforced strict signal payload validation (`sdp` / `ice-candidate`), signal byte/count caps, and `by_session_to_timestamp` indexing. Frontend implements Perfect Negotiation with glare rollback + epoch guards, early ICE candidate buffering, per-peer remote stroke/point caps, and immediate peer disconnection on revocation.
 
 ---
 
@@ -362,10 +364,12 @@ This document tracks the repository audit findings so work can continue across s
 
 ### AUD-015: Fix thumbnail generation and storage
 
-- Status: TODO
+- Status: IN PROGRESS
 - Area: CPU / Database bandwidth
 - Files:
   - `src/hooks/useThumbnailGenerator.ts`
+  - `src/components/KonvaCanvas.tsx`
+  - `src/components/PaintingView.tsx`
   - `convex/paintingSessions.ts`
   - `convex/schema.ts`
 - Problem: Every interval scans full-resolution pixels on the main thread. The change check compares a source image data URL with the previous JPEG thumbnail, so it does not detect unchanged canvases. Thumbnails are stored inline in session documents.
@@ -378,16 +382,17 @@ This document tracks the repository audit findings so work can continue across s
   - An unchanged canvas produces no thumbnail encode or database write.
   - Thumbnail work does not create a noticeable main-thread stall.
   - Session list queries do not read embedded base64 image payloads.
-- Verification: Not run
-- Notes:
+- Verification: `src/utils/canvasCapture.test.ts`, `convex/paintingSessions.test.ts` PASS.
+- Notes: Updated 2026-12-22. Thumbnail updates are authorized and bounded server-side (`MAX_THUMBNAIL_URL_LENGTH`), generated directly at thumbnail resolution (`<=400x400`) with a fast `Uint32Array` blank check and content-key skip (`thumbnailContentKey` covering strokes, paint transforms, layers, and images) plus debounced post-stroke capture. Remaining: move thumbnail storage from inline data URLs on `paintingSessions` to Convex `_storage` blobs.
 
 ### AUD-016: Add client code splitting
 
-- Status: TODO
+- Status: IN PROGRESS
 - Area: Bundle performance
 - Files:
   - `src/routes/index.tsx`
   - `src/components/PaintingView.tsx`
+  - `src/components/ToolPanel.tsx`
   - Modal and admin/debug components under `src/components/`
 - Baseline: Production build produced initial chunks of approximately 468.35 KB and 643.42 KB minified (134.32 KB and 205.30 KB gzip).
 - Required changes:
@@ -397,8 +402,8 @@ This document tracks the repository audit findings so work can continue across s
 - Acceptance criteria:
   - No initial client chunk exceeds the agreed budget.
   - Editor startup behavior is verified on a throttled mobile profile.
-- Verification: Baseline recorded 2026-07-09
-- Notes:
+- Verification: `corepack pnpm build` PASS (2026-12-22); lazy chunks emitted for modals, admin/debug panels, and deferred PostHog (~210 KB).
+- Notes: Updated 2026-12-22. Lazy-loaded all modals (`ImageUploadModal`, `AIGenerationModal`, `BackgroundRemovalModal`, `MergeTwoModal`, `ExportModal`, `AuthModal`, `LibraryModal`, `GuestRecentModal`, `BrushSettingsModal`, `DraggableWindow`, `ShareModal`) and admin/debug overlays (`AdminPanel`, `SessionInfo`, `P2PStatus`, `P2PDebugPanel`), and deferred `posthog-js` until browser idle. Remaining: route-level Konva splitting and automated CI bundle-size budget.
 
 ### AUD-017: Replace long provider polling actions
 
@@ -421,7 +426,7 @@ This document tracks the repository audit findings so work can continue across s
 
 ### AUD-018: Reduce sensitive and high-volume logging
 
-- Status: TODO
+- Status: IN PROGRESS
 - Area: Privacy / Operations
 - Files:
   - AI functions under `convex/`
@@ -438,8 +443,8 @@ This document tracks the repository audit findings so work can continue across s
 - Acceptance criteria:
   - Production logs contain no secrets or user content.
   - Log volume remains bounded during drawing and provider polling.
-- Verification: Not run
-- Notes:
+- Verification: `convex/aiOperations.test.ts` (`sanitizeProviderError`), `convex/polar.test.ts` (sensitive-log redaction) PASS.
+- Notes: Updated 2026-12-22. Sanitized provider error payloads (`sanitizeProviderError`), redacted Polar webhook secrets/payloads, gated frontend/P2P debug logs behind `import.meta.env.DEV`, and removed noisy per-stroke/render logs. Remaining: add a shared structured logger helper across backend modules.
 
 ### AUD-019: Harden self-hosting configuration
 
@@ -463,7 +468,7 @@ This document tracks the repository audit findings so work can continue across s
   - Security headers are verified against production responses.
 - Verification: `zsh -n selfhost/bin/start-app.sh selfhost/bin/backup.sh` PASS; `bash -n selfhost/preview/*.sh` PASS; `pnpm run typecheck` PASS; `pnpm run build` PASS.
 - Verification (headers): `src/lib/securityHeaders.test.ts`; built server (`node .output/server/index.mjs`) responses to `/`, `/?session=…`, `/login` and a 404 carry the CSP, HSTS and X-Frame-Options headers, and the apex 308, `/sign-up` 307 and proxied auth 302/401/413 responses carry HSTS and X-Frame-Options; browser console on `/` and `/?session=…` shows no CSP violations, with PostHog's lazy scripts loading. Not yet verified against production responses.
-- Notes: Updated 2026-11-22. Bound production Docker ports (`3210`, `3211`, `6791`) and Nitro (`HOST=127.0.0.1`) to loopback by default, fixed `start-app.sh` / `backup.sh` default paths (`$HOME/apps/wepaintai`) and zsh `NOMATCH` bugs, added `unzip -tq` integrity verification to `backup.sh`, and added baseline security headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`) + 308 apex/www canonicalization in `server/middleware/canonical-host.ts`. Updated 2026-11-24 (PR #102 review fixes): Convex images moved to `ghcr.io/convex/convex-backend` / `ghcr.io/convex/convex-dashboard` (the `ghcr.io/get-convex/*` paths return 403) and `docker-compose.yml` now defaults to pinned digests; the Cloudflare tunnel example targets `127.0.0.1` to match the loopback binds; `selfhost/launchd/*.plist` point at `~/apps/wepaintai`; `backup.sh` fails loudly when the checkout, `.env.convex`, or the Convex CLI is missing; the README documents Docker Desktop start-at-login and routine backup checks. Preview deploys run trusted scripts from a `main` checkout under `pull_request_target` with the PR checked out as data, verify `~/apps/wepaintai-previews/bin/*` checksums, and install with `--ignore-scripts`; the residual same-user runner risk and the org-admin/sudo follow-ups (runner group restricted to `main` workflows, dedicated runner user or ephemeral VM) are documented in `selfhost/preview/README.md`. Remaining: offsite backup sync and the runner-isolation follow-ups. Updated 2026-12-08: preview deploys are disabled until runner isolation is done. `deploy-preview.yml` now runs only when the repository variable `PREVIEWS_ENABLED` is `true` (unset by default), so no PR code runs on the production host. Cleanup on PR close still runs. Browser security headers done 2026-11-24 (PR #101). `server/middleware/canonical-host.ts` sets HSTS (`max-age=31536000; includeSubDomains`), `X-Frame-Options: DENY`, `X-Content-Type-Options`, `Referrer-Policy` and `Permissions-Policy` on every response, including non-2xx responses (404, redirects, 413, proxied auth errors), which h3 would otherwise send without event headers. The root route's `headers` sends an enforced CSP on all SSR HTML (including the 404 page) with a per-request nonce from `src/router.tsx` that TanStack Start puts on every inline script: `script-src 'self' 'nonce-…'` plus the PostHog hosts (no `unsafe-inline` or `unsafe-eval`), `frame-ancestors 'none'`, `base-uri 'self'`, `object-src 'none'` and `form-action 'self'` (Google sign-in is a fetch plus a top-level navigation, not a form post). The CSP is skipped under `vite dev`. HSTS `includeSubDomains` also applies to every `*.wepaint.ai` host once a browser sees it on the apex redirect, so all subdomains must stay HTTPS-only.
+- Notes: Updated 2026-11-22. Bound production Docker ports (`3210`, `3211`, `6791`) and Nitro (`HOST=127.0.0.1`) to loopback by default, fixed `start-app.sh` / `backup.sh` default paths (`$HOME/apps/wepaintai`) and zsh `NOMATCH` bugs, added `unzip -tq` integrity verification to `backup.sh`, and added baseline security headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`) + 308 apex/www canonicalization in `server/middleware/canonical-host.ts`. Updated 2026-11-24 (PR #102 review fixes): Convex images moved to `ghcr.io/convex/convex-backend` / `ghcr.io/convex/convex-dashboard` (the `ghcr.io/get-convex/*` paths return 403) and `docker-compose.yml` now defaults to pinned digests; the Cloudflare tunnel example targets `127.0.0.1` to match the loopback binds; `selfhost/launchd/*.plist` point at `~/apps/wepaintai`; `backup.sh` fails loudly when the checkout, `.env.convex`, or the Convex CLI is missing; the README documents Docker Desktop start-at-login and routine backup checks. Preview deploys run trusted scripts from a `main` checkout under `pull_request_target` with the PR checked out as data, verify `~/apps/wepaintai-previews/bin/*` checksums, and install with `--ignore-scripts`; the residual same-user runner risk and the org-admin/sudo follow-ups (runner group restricted to `main` workflows, dedicated runner user or ephemeral VM) are documented in `selfhost/preview/README.md`. Remaining: offsite backup sync and the runner-isolation follow-ups. Updated 2026-12-08: preview deploys are disabled until runner isolation is done. `deploy-preview.yml` now runs only when the repository variable `PREVIEWS_ENABLED` is `true` (unset by default), so no PR code runs on the production host. Cleanup on PR close still runs. Browser security headers done 2026-11-24 (PR #101). `server/middleware/canonical-host.ts` sets HSTS (`max-age=31536000; includeSubDomains`), `X-Frame-Options: DENY`, `X-Content-Type-Options`, `Referrer-Policy` and `Permissions-Policy` on every response, including non-2xx responses (404, redirects, 413, proxied auth errors), which h3 would otherwise send without event headers. The root route's `headers` sends an enforced CSP on all SSR HTML (including the 404 page) with a per-request nonce from `src/router.tsx` that TanStack Start puts on every inline script: `script-src 'self' 'nonce-…'` plus the PostHog hosts (no `unsafe-inline` or `unsafe-eval`), `frame-ancestors 'none'`, `base-uri 'self'`, `object-src 'none'` and `form-action 'self'` (Google sign-in is a fetch plus a top-level navigation, not a form post). The CSP is skipped under `vite dev`. HSTS `includeSubDomains` also applies to every `*.wepaint.ai` host once a browser sees it on the apex redirect, so all subdomains must stay HTTPS-only. Updated 2026-12-22: hardened `selfhost/docker-compose.yml` (required `INSTANCE_SECRET`, `DISABLE_BEACON=true`, CPU/memory limits, backend/dashboard healthchecks), moved launchd logs from `/tmp` to `~/Library/Logs/wepaintai/`, added atomic lock/PID handling + `umask 077` + `chmod 700` to `backup.sh`, gated `cleanup-preview.yml` queue dispatch on `PREVIEWS_ENABLED`, tightened CSP (`style-src-elem 'self'`, `style-src-attr 'unsafe-inline'`, `frame-src 'none'`, narrowed `connect-src`), and patched all Critical/High production CVEs. Remaining: offsite backup sync, runner isolation, and verifying live production response headers post-deploy.
 
 ### AUD-020: Add automated tests and CI gates
 
@@ -482,8 +487,8 @@ This document tracks the repository audit findings so work can continue across s
 - Acceptance criteria:
   - Pull requests cannot merge with failing typecheck, tests, or build.
   - Critical authorization, token, payment, and concurrency paths have regression coverage.
-- Verification: `pnpm run test:run` PASS (9 files, 64 tests); `pnpm run typecheck` PASS; `pnpm exec eslint . --quiet` PASS; `pnpm run build` PASS.
-- Notes: Updated 2026-11-22. Added GitHub-hosted `.github/workflows/ci.yml` running pinned `corepack pnpm` install, typecheck, tests, lint, and production build on PRs and pushes to `main`. Added regression tests in `convex/sessionAuth.test.ts`, `convex/strokes.test.ts`, `convex/tokens.test.ts`, and `convex/polar.test.ts` (64 tests total). React Testing Library UI tests, Playwright E2E tests, and branch-protection required-check configuration remain to complete AUD-020.
+- Verification: `corepack pnpm test:run` PASS (35 test files, 411 tests across `convex/`, `src/`, `server/`, `selfhost/`); `corepack pnpm typecheck` PASS; `corepack pnpm exec eslint . --quiet` PASS; `corepack pnpm audit --prod --audit-level=high` PASS (0 Critical/High); `corepack pnpm build` PASS.
+- Notes: Updated 2026-12-22. Hardened `.github/workflows/ci.yml` with SHA-pinned actions, pnpm cache, production `pnpm audit --prod --audit-level=high`, `shellcheck` + `bash -n` + `zsh -n`, and full test/typecheck/lint/build gates; added `.github/dependabot.yml` for npm and GitHub Actions. Remaining: Playwright E2E tests and branch-protection required-check configuration.
 
 ### AUD-021: Pay down lint and React correctness warnings
 
@@ -527,10 +532,12 @@ This document tracks the repository audit findings so work can continue across s
 
 ### AUD-023: Add privacy controls for analytics
 
-- Status: TODO
+- Status: IN PROGRESS
 - Area: Privacy
 - Files:
   - `src/client.tsx`
+  - `src/lib/analyticsPrivacy.ts`
+  - `src/lib/analyticsPrivacy.test.ts`
 - Problem: PostHog initializes unconditionally, while the repository contains no privacy/consent surface or documented data policy.
 - Required changes:
   - Make analytics environment-controlled.
@@ -540,17 +547,18 @@ This document tracks the repository audit findings so work can continue across s
 - Acceptance criteria:
   - Development/self-hosted installations can disable analytics completely.
   - Sensitive editor and authentication data is excluded from analytics.
-- Verification: Not run
-- Notes:
+- Verification: `src/lib/analyticsPrivacy.test.ts` PASS (2026-12-22).
+- Notes: Updated 2026-12-22. Removed hardcoded PostHog token fallback (`VITE_POSTHOG_KEY` opt-in in prod only), enabled `persistence: 'memory'`, `respect_dnt: true`, `autocapture: false`, `disable_session_recording: true`, `disable_surveys: true`, `disable_external_dependency_loading: true`, `advanced_disable_flags: true`, `disable_capture_url_hashes: true`, and `scrubAnalyticsEvent`. Remaining: document regional privacy/consent policy.
 
 ### AUD-024: Improve accessibility coverage
 
-- Status: TODO
+- Status: IN PROGRESS
 - Area: Accessibility
 - Files:
   - `src/routes/__root.tsx`
+  - `src/components/Modal.tsx`
   - Modal components under `src/components/`
-  - Canvas/tool controls
+  - `src/components/ToolPanel.tsx`
 - Problem: No accessibility linting or automated testing is configured. The root lacks `lang`, several modals lack dialog/focus-management semantics, and some icon controls lack accessible labels.
 - Required changes:
   - Add `eslint-plugin-jsx-a11y` and automated axe checks.
@@ -560,8 +568,8 @@ This document tracks the repository audit findings so work can continue across s
   - Primary flows pass automated axe checks.
   - All interactive controls are keyboard reachable and named.
   - Modals correctly manage focus.
-- Verification: Not run
-- Notes:
+- Verification: `src/components/PaintingView.test.ts` PASS (accessible modals, Escape dismissal, sibling layer buttons, labeled opacity slider).
+- Notes: Updated 2026-12-22. Added `<html lang="en">`, shared accessible `Modal` component (`role="dialog"`, `aria-modal="true"`, focus trap + restore, nested modal stack, Escape/backdrop dismissal) across all dialogs, accessible tablist/tabpanel & sibling layer controls in `ToolPanel`, and `role="alert"` on error banners. Remaining: `eslint-plugin-jsx-a11y` and automated axe checks.
 
 ---
 
@@ -569,11 +577,15 @@ This document tracks the repository audit findings so work can continue across s
 
 ### AUD-025: Correct setup and architecture documentation
 
-- Status: TODO
+- Status: DONE
 - Area: Documentation
 - Files:
   - `README.md`
+  - `CLAUDE.md`
+  - `AGENTS.md`
   - `.env.example`
+  - `selfhost/README.md`
+  - `selfhost/.env.example`
   - `docs/`
 - Problem: README port and directory examples are stale, production prerequisites are incomplete, and security assumptions are not documented.
 - Required changes:
@@ -584,16 +596,18 @@ This document tracks the repository audit findings so work can continue across s
 - Acceptance criteria:
   - A clean clone can be started from the README without undocumented steps.
   - Production startup fails with clear messages for every missing required variable.
-- Verification: Not run
-- Notes:
+- Verification: Docs reviewed and cross-checked against `package.json`, `selfhost/`, and `convex/` (2026-12-22).
+- Notes: Completed 2026-12-22. Aligned `README.md`, `CLAUDE.md`, `AGENTS.md`, `.env.example`, `selfhost/README.md`, `selfhost/.env.example`, and `selfhost/launchd/*.plist` with current TanStack Start + Vite + self-hosted Mac mini architecture, ports, env vars, and LaunchAgent migration commands.
 
 ### AUD-026: Enforce the repository-pinned pnpm version
 
-- Status: TODO
+- Status: DONE
 - Area: Developer experience / Reproducibility
 - Files:
   - `package.json`
-  - Future CI workflows
+  - `.github/workflows/ci.yml`
+  - `selfhost/bin/backup.sh`
+  - `selfhost/bin/start-app.sh`
 - Problem: Bare pnpm 11 ignored the current `pnpm` configuration and produced an incompatible local dependency state; `corepack pnpm` correctly selected pnpm 10.34.4.
 - Required changes:
   - Use Corepack in README, deployment scripts, and CI.
@@ -601,8 +615,8 @@ This document tracks the repository audit findings so work can continue across s
 - Acceptance criteria:
   - Local and CI installs use the pinned package-manager version.
   - Frozen-lockfile installation is reproducible.
-- Verification: `corepack pnpm install --frozen-lockfile` passed 2026-07-09
-- Notes:
+- Verification: `corepack pnpm install --frozen-lockfile` PASS; `.github/workflows/ci.yml` uses SHA-pinned `pnpm/action-setup` reading `packageManager` from `package.json` (`pnpm@10.34.4`).
+- Notes: Completed 2026-12-22. `package.json` pins `"packageManager": "pnpm@10.34.4"` and `"engines": { "node": ">=22.12.0", "pnpm": ">=10.34.4 <11" }`; CI and selfhost scripts enforce the pinned version and non-interactive Corepack downloads (`COREPACK_ENABLE_DOWNLOAD_PROMPT=0`).
 
 ---
 

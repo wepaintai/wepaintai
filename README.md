@@ -6,8 +6,8 @@ A real-time collaborative painting app with AI-powered image generation, built w
 
 ## ✨ Features
 
-- **🎨 Real-time Collaborative Painting** - Draw together with friends in real-time using WebSocket connections
-- **🤖 AI Image Generation** - Transform your canvas sketches into AI-generated images using Replicate's Flux Kontext Pro
+- **🎨 Real-time Collaborative Painting** - Draw together with friends in real-time using WebSocket connections and P2P live strokes
+- **🤖 AI Image Tools** - Transform sketches with Google Gemini or Replicate (Flux Kontext Pro), remove image backgrounds, and merge layers with AI
 - **🖼️ Layer Management** - Work with multiple layers including paint, uploaded images, and AI-generated content
 - **🛠️ Advanced Drawing Tools** - Brush, eraser, pan tool with customizable sizes and opacity
 - **📱 Responsive Design** - Works seamlessly on desktop and mobile devices
@@ -20,39 +20,40 @@ A real-time collaborative painting app with AI-powered image generation, built w
 
 ### Prerequisites
 
-- Node.js (v18+ recommended)
-- pnpm package manager
-- Convex account (free tier available for local development)
+- Node.js 22+ (`>=22.12.0`)
+- pnpm via Corepack (`corepack enable`)
+- Convex CLI (local backend runs free without a cloud account)
 
 ### Installation
 
 1. **Clone the repository:**
    ```bash
-   git clone https://github.com/yourusername/wepaintai.git
+   git clone https://github.com/wepaintai/wepaintai.git
    cd wepaintai
    ```
 
 2. **Install dependencies:**
    ```bash
-   pnpm install
+   corepack pnpm install
    ```
 
 3. **Set up environment variables:**
-   Create a `.env.local` file:
+   Copy `.env.example` to `.env.local` (or create `.env.local`):
    ```bash
-   # For local development (disable auth)
+   # Optional for local development (bypass Google OAuth)
    VITE_AUTH_DISABLED=true
-   
-   # Convex URL (auto-set by dev commands)
+
+   # Convex URLs (local backend defaults; updated automatically by `pnpm dev`)
    VITE_CONVEX_URL=http://127.0.0.1:3210
+   VITE_CONVEX_SITE_URL=http://127.0.0.1:3211
    ```
 
 4. **Run locally with free local backend:**
    ```bash
-   pnpm dev
+   corepack pnpm dev
    ```
    
-   This starts both the frontend (http://localhost:5173) and a local Convex backend - no cloud services needed!
+   This starts both the frontend (http://localhost:3000) and a local Convex backend — no cloud services needed!
 
 ## 🛠️ Development
 
@@ -60,37 +61,54 @@ A real-time collaborative painting app with AI-powered image generation, built w
 
 ```bash
 # Development
-pnpm dev              # Local dev with local Convex backend (free, recommended)
-pnpm dev:cloud        # Local dev with cloud Convex backend
-pnpm dev:prod-db      # Local dev with production database (use carefully!)
+pnpm dev              # Local dev (Vite on :3000 + local Convex backend)
+pnpm dev:cloud        # Local dev with Convex Cloud backend
+pnpm dev:prod-db      # Local frontend against self-hosted prod Convex (use carefully!)
 
-# Build & Deploy
-pnpm build            # Build for production
-pnpm start            # Start production server
-npx convex deploy     # Deploy backend to Convex cloud
+# Quality & Testing
+pnpm typecheck        # TypeScript check (app + convex)
+pnpm test             # Vitest in watch mode
+pnpm test:run         # Run all unit/integration tests once
+pnpm lint             # ESLint across the repository
+pnpm format           # Prettier write (`pnpm format:check` to verify)
+
+# Build, Deploy & Ops
+pnpm build            # Production SSR build (TanStack Start + Nitro)
+pnpm start            # Start production server from .output/
+pnpm deploy:convex    # Deploy Convex functions/schema to self-hosted prod
+pnpm backup:convex    # Run verified Convex backup script
 ```
 
 ### Tech Stack
 
-- **Frontend**: TanStack Start (React 19 + file-based routing)
-- **Canvas**: Konva.js for high-performance 2D graphics
-- **Backend**: Convex (real-time serverless database)
-- **Authentication**: Better Auth (self-hosted, optional for local dev)
-- **AI**: Replicate API (Flux Kontext Pro model)
-- **Styling**: Tailwind CSS
+- **Frontend**: TanStack Start (React 19 + file-based routing + Nitro SSR)
+- **Canvas**: Konva.js (`react-konva`) + `perfect-freehand` for smooth 2D strokes
+- **Backend**: Convex (self-hosted real-time database, file storage, and HTTP actions)
+- **Authentication**: Better Auth (self-hosted Google OAuth via `@convex-dev/better-auth`)
+- **AI**: Google Gemini (image generation) and Replicate (Flux Kontext Pro generation, background removal, and image merging)
+- **Billing**: Polar (one-time token packs with signed webhooks and reconciliation)
+- **Styling**: Tailwind CSS v4 (`@tailwindcss/vite`)
+- **Testing**: Vitest (`convex-test`, `happy-dom`, Node)
+- **Deployment**: Self-hosted on Mac mini (launchd + Docker Convex + Cloudflare Tunnel; see [`selfhost/README.md`](selfhost/README.md))
 - **Language**: TypeScript
 
 ### Project Structure
 
 ```
-/app
-  /routes         # File-based routing
-  /components     # React components (Canvas, ToolPanel, etc.)
-  /hooks          # Custom React hooks
-/convex
-  /functions      # Backend functions (queries, mutations)
-  schema.ts       # Database schema
-/public           # Static assets
+src/
+  routes/         # TanStack Router file-based routes (__root.tsx, index.tsx, api/auth/$.ts)
+  components/     # React UI components (PaintingView, KonvaCanvas, ToolPanel, modals)
+  hooks/          # Custom React hooks
+  context/        # Editor and clipboard React contexts
+  lib/            # Convex/auth/WebRTC/security helpers
+  utils/          # Canvas, export, and guest-key utilities
+  styles/         # Tailwind CSS v4 entrypoint (app.css)
+server/
+  middleware/     # Nitro SSR middleware (canonical host & security headers)
+convex/           # Convex backend functions, HTTP router, crons, and schema.ts
+selfhost/         # Self-hosted Docker Compose, launchd plists, backup & preview scripts
+docs/             # Setup guides (Polar billing, etc.)
+public/           # Static assets
 ```
 
 ## 🎨 Features in Detail
@@ -101,11 +119,11 @@ npx convex deploy     # Deploy backend to Convex cloud
 - Presence system shows live cursors
 - URL-based session sharing
 
-### AI Image Generation
-- Powered by Replicate's Flux Kontext Pro model
-- Adjustable canvas influence (0-100% weight)
-- Seamless integration with the painting canvas
-- Generated images become new layers
+### AI Image Tools
+- **Generation**: Google Gemini (`gemini-2.5-flash-image-preview` by default) and Replicate Flux Kontext Pro with adjustable canvas influence (0–100% weight)
+- **Background Removal**: Replicate-powered cutout for image layers
+- **Image Merging**: Blend two image layers (with an optional control layer) via Replicate
+- Generated images are stored in Convex storage and added as canvas layers
 
 ### Layer System
 - **Paint Layer**: All brush strokes combined
@@ -144,14 +162,16 @@ We welcome contributions! Whether you're fixing bugs, adding features, or improv
 
 ## 🐛 Known Issues
 
-- AI generation requires Replicate API token (see setup docs)
+- AI features require `REPLICATE_API_TOKEN` and/or `GEMINI_API_KEY` in the Convex deployment environment (see setup docs)
 - Some content may be flagged by moderation - try different prompts
 - Local storage limited to browser session in development
 
 ## 📚 Documentation
 
 For detailed setup and configuration:
-- [Authentication Setup](CLAUDE.md#authentication-setup)
+- [Self-Hosting Guide (Mac mini)](selfhost/README.md)
+- [Polar Billing Setup](docs/POLAR_SETUP.md)
+- [Authentication Setup](CLAUDE.md#authentication-setup-better-auth)
 - [Environment Variables](CLAUDE.md#environment-variables)
 - [AI Configuration](CLAUDE.md#ai-image-generation)
 - [Development Notes](CLAUDE.md#development-notes)
