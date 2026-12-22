@@ -26,42 +26,116 @@ function generateEditKey(excludeKeys: Array<string | undefined> = []): string {
   throw new Error("Failed to generate unique edit key");
 }
 
-const EVICT_BATCH = 500;
+export const EVICT_BATCH = 200;
+export const MIN_CANVAS_DIMENSION = 64;
+export const MAX_CANVAS_DIMENSION = 8192;
+export const MAX_SESSION_NAME_LENGTH = 200;
+export const MIN_GUEST_KEY_LENGTH = 16;
+export const MAX_GUEST_KEY_LENGTH = 128;
+const MAX_CLAIM_GUEST_ID_LENGTH = 128;
 
-/**
- * Rotating or revoking the edit link invalidates every collaborator at once.
- * Drop their presence rows, live strokes and pending WebRTC signals so the
- * editor set other clients derive from presence (used to ignore P2P packets
- * from peers who are no longer editors) updates immediately instead of after
- * the presence staleness window. The signed-in owner's own rows are kept; a
- * guest owner's row is recreated by its next presence heartbeat. Revoked
- * clients can't write new rows: presence and live strokes require edit access.
- */
-async function evictCollaborators(ctx: MutationCtx, session: Doc<"paintingSessions">) {
-  const isOwnerRow = (row: { userId?: Id<"users"> }) =>
-    session.createdBy !== undefined && row.userId === session.createdBy;
-  const presence = await ctx.db
-    .query("userPresence")
-    .withIndex("by_session", (q) => q.eq("sessionId", session._id))
-    .take(EVICT_BATCH);
-  for (const row of presence) {
-    if (!isOwnerRow(row)) await ctx.db.delete(row._id);
-  }
-  const live = await ctx.db
-    .query("liveStrokes")
-    .withIndex("by_session", (q) => q.eq("sessionId", session._id))
-    .take(EVICT_BATCH);
-  for (const row of live) {
-    if (!isOwnerRow(row)) await ctx.db.delete(row._id);
-  }
-  const signals = await ctx.db
-    .query("webrtcSignals")
-    .withIndex("by_session_to", (q) => q.eq("sessionId", session._id))
-    .take(EVICT_BATCH);
-  for (const row of signals) {
-    await ctx.db.delete(row._id);
+function assertValidCanvasDimensions(width: number, height: number): void {
+  if (
+    !Number.isFinite(width) ||
+    !Number.isInteger(width) ||
+    width < MIN_CANVAS_DIMENSION ||
+    width > MAX_CANVAS_DIMENSION ||
+    !Number.isFinite(height) ||
+    !Number.isInteger(height) ||
+    height < MIN_CANVAS_DIMENSION ||
+    height > MAX_CANVAS_DIMENSION
+  ) {
+    throw new Error(
+      `Canvas dimensions must be integers between ${MIN_CANVAS_DIMENSION} and ${MAX_CANVAS_DIMENSION}`
+    );
   }
 }
+
+function assertValidSessionName(name: string, allowEmpty: boolean): void {
+  if (!allowEmpty && name.trim().length === 0) {
+    throw new Error("Session name cannot be empty");
+  }
+  if (name.length > MAX_SESSION_NAME_LENGTH) {
+    throw new Error(`Session name is too long (max ${MAX_SESSION_NAME_LENGTH} characters)`);
+  }
+}
+
+/**
+ * Rotating/revoking the edit link or deleting/restoring a session invalidates
+ * active collaborators at once. Drop their presence rows, live strokes and
+ * pending WebRTC signals so the editor set other clients derive from presence
+ * updates immediately instead of after the presence staleness window.
+ * Reschedules itself if any bounded batch returns full.
+ */
+async function evictCollaboratorsBatch(
+  ctx: MutationCtx,
+  sessionId: Id<"paintingSessions">,
+  ownerId: Id<"users"> | undefined,
+  evictedBefore: number,
+): Promise<void> {
+  const isOwnerRow = (row: { userId?: Id<"users"> }) =>
+    ownerId !== undefined && row.userId === ownerId;
+
+  const [presence, live, signals] = await Promise.all([
+    ctx.db
+      .query("userPresence")
+      .withIndex("by_session_last_seen", (q) =>
+        q.eq("sessionId", sessionId).lte("lastSeen", evictedBefore)
+      )
+      .take(EVICT_BATCH),
+    ctx.db
+      .query("liveStrokes")
+      .withIndex("by_session_last_updated", (q) =>
+        q.eq("sessionId", sessionId).lte("lastUpdated", evictedBefore)
+      )
+      .take(EVICT_BATCH),
+    ctx.db
+      .query("webrtcSignals")
+      .withIndex("by_session_to", (q) => q.eq("sessionId", sessionId))
+      .take(EVICT_BATCH),
+  ]);
+
+  const presenceIdsToDelete = presence.filter((row) => !isOwnerRow(row)).map((row) => row._id);
+  const liveIdsToDelete = live.filter((row) => !isOwnerRow(row)).map((row) => row._id);
+  const signalIdsToDelete = signals
+    .filter((row) => row.timestamp <= evictedBefore)
+    .map((row) => row._id);
+
+  await Promise.all([
+    ...presenceIdsToDelete.map((id) => ctx.db.delete(id)),
+    ...liveIdsToDelete.map((id) => ctx.db.delete(id)),
+    ...signalIdsToDelete.map((id) => ctx.db.delete(id)),
+  ]);
+
+  const needsMore =
+    (presence.length === EVICT_BATCH && presenceIdsToDelete.length > 0) ||
+    (live.length === EVICT_BATCH && liveIdsToDelete.length > 0) ||
+    (signals.length === EVICT_BATCH && signalIdsToDelete.length > 0);
+  if (needsMore) {
+    await ctx.scheduler.runAfter(0, internal.paintingSessions.evictCollaboratorsInternal, {
+      sessionId,
+      ownerId,
+      evictedBefore,
+    });
+  }
+}
+
+async function evictCollaborators(ctx: MutationCtx, session: Doc<"paintingSessions">): Promise<void> {
+  await evictCollaboratorsBatch(ctx, session._id, session.createdBy, Date.now());
+}
+
+export const evictCollaboratorsInternal = internalMutation({
+  args: {
+    sessionId: v.id("paintingSessions"),
+    ownerId: v.optional(v.id("users")),
+    evictedBefore: v.optional(v.number()),
+  },
+  returns: v.null(),
+  handler: async (ctx, args): Promise<null> => {
+    await evictCollaboratorsBatch(ctx, args.sessionId, args.ownerId, args.evictedBefore ?? Date.now());
+    return null;
+  },
+});
 
 /**
  * Create a new painting session
@@ -75,43 +149,44 @@ export const createSession = mutation({
     guestKey: v.optional(v.string()),
   },
   returns: v.id("paintingSessions"),
-  handler: async (ctx, args) => {
-    let userId: Id<"users"> | undefined = undefined;
-    
-    try {
-      // Get the authenticated user ID if available
-      const identity = await ctx.auth.getUserIdentity();
-      console.log("[createSession] Identity:", identity ? { subject: identity.subject, email: identity.email } : null);
-      
-      if (identity) {
-        // Find the user by their Better Auth ID
-        const user = await ctx.db
-          .query("users")
-          .withIndex("by_auth_id", (q) => q.eq("authId", identity.subject))
-          .first();
-
-        console.log("[createSession] Found user:", user ? { _id: user._id, email: user.email } : null);
-
-        if (user) {
-          userId = user._id;
-        } else {
-          // Fallback: the signup trigger normally creates the user row
-          console.log("[createSession] Creating new user for:", identity.email);
-          userId = await createUserWithWelcomeTokens(ctx, {
-            authId: identity.subject,
-            email: identity.email,
-            name: identity.name || identity.givenName,
-          });
-          console.log("[createSession] Created user with ID:", userId);
-        }
-      } else {
-        console.log("[createSession] No identity found - creating guest session");
-      }
-    } catch (error) {
-      // Log error but continue - allow guest users to create sessions
-      console.error("[createSession] Error getting/creating user:", error);
+  handler: async (ctx, args): Promise<Id<"paintingSessions">> => {
+    assertValidCanvasDimensions(args.canvasWidth, args.canvasHeight);
+    if (args.name !== undefined) {
+      assertValidSessionName(args.name, true);
     }
-    
+
+    const identity = await ctx.auth.getUserIdentity();
+    let userId: Id<"users"> | undefined = undefined;
+
+    if (identity) {
+      // When authenticated, let DB errors fail loudly instead of silently
+      // falling back to an ownerless session.
+      const user = await ctx.db
+        .query("users")
+        .withIndex("by_auth_id", (q) => q.eq("authId", identity.subject))
+        .first();
+
+      if (user) {
+        userId = user._id;
+      } else {
+        userId = await createUserWithWelcomeTokens(ctx, {
+          authId: identity.subject,
+          email: identity.email,
+          name: identity.name || identity.givenName,
+        });
+      }
+    } else {
+      if (
+        !args.guestKey ||
+        args.guestKey.trim().length < MIN_GUEST_KEY_LENGTH ||
+        args.guestKey.length > MAX_GUEST_KEY_LENGTH
+      ) {
+        throw new Error(
+          `A valid guestKey (${MIN_GUEST_KEY_LENGTH}-${MAX_GUEST_KEY_LENGTH} characters) is required for guest sessions`
+        );
+      }
+    }
+
     const sessionId = await ctx.db.insert("paintingSessions", {
       name: args.name,
       createdBy: userId,
@@ -124,7 +199,7 @@ export const createSession = mutation({
       paintLayerOrder: 0, // Initialize paint layer at the bottom
       paintLayerVisible: true, // Paint layer visible by default
     });
-    
+
     // Always create an initial paint layer for the session
     await ctx.db.insert("paintLayers", {
       sessionId,
@@ -135,9 +210,7 @@ export const createSession = mutation({
       createdBy: userId,
       createdAt: Date.now(),
     });
-    
-    console.log("[createSession] Created session:", sessionId, "with userId:", userId);
-    
+
     return sessionId;
   },
 });
@@ -332,6 +405,8 @@ export const updateSessionName = mutation({
       throw new Error("You can only rename your own sessions");
     }
 
+    assertValidSessionName(args.name, false);
+
     await ctx.db.patch(args.sessionId, {
       name: args.name,
     });
@@ -349,7 +424,7 @@ export const deleteSession = mutation({
   args: {
     sessionId: v.id("paintingSessions"),
   },
-  handler: async (ctx, args) => {
+  handler: async (ctx, args): Promise<void> => {
     const identity = await ctx.auth.getUserIdentity();
     if (!identity) {
       throw new Error("Must be logged in to delete sessions");
@@ -372,6 +447,7 @@ export const deleteSession = mutation({
     }
 
     await ctx.db.patch(args.sessionId, { deletedAt: Date.now() });
+    await evictCollaborators(ctx, session);
   },
 });
 
@@ -416,7 +492,7 @@ export const restoreSession = mutation({
     sessionId: v.id("paintingSessions"),
   },
   returns: v.union(v.literal("restored"), v.literal("not_found"), v.literal("expired")),
-  handler: async (ctx, args) => {
+  handler: async (ctx, args): Promise<"restored" | "not_found" | "expired"> => {
     const identity = await ctx.auth.getUserIdentity();
     if (!identity) {
       throw new Error("Must be logged in to restore sessions");
@@ -447,6 +523,7 @@ export const restoreSession = mutation({
     // Restoring never revives the old collaboration link: any edit link that
     // was shared before the delete stays dead until the owner enables a new one.
     await ctx.db.patch(args.sessionId, { deletedAt: undefined, editKey: undefined });
+    await evictCollaborators(ctx, session);
     return "restored";
   },
 });
@@ -597,7 +674,12 @@ export const purgeDeletedSessions = internalMutation({
     deletedDocs: v.number(),
     rescheduled: v.boolean(),
   }),
-  handler: async (ctx) => {
+  handler: async (ctx): Promise<{
+    queued: number;
+    purged: number;
+    deletedDocs: number;
+    rescheduled: boolean;
+  }> => {
     const now = Date.now();
     const cutoff = now - DELETED_SESSION_GRACE_MS;
 
@@ -631,7 +713,7 @@ export const purgeDeletedSessions = internalMutation({
       newlyExpired.length === PURGE_ENQUEUE_PER_RUN || queue.length === PURGE_SESSIONS_PER_RUN;
     let purged = 0;
     for (const session of queue) {
-      if (budget <= 0) {
+      if (budget <= 0 || storageBudget <= 0) {
         workRemains = true;
         break;
       }
@@ -675,16 +757,8 @@ function assertValidThumbnailUrl(url: string) {
     throw new Error("Thumbnail is too large");
   }
   const isImageDataUrl = /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(url);
-  let isHttpsUrl = false;
   if (!isImageDataUrl) {
-    try {
-      isHttpsUrl = new URL(url).protocol === "https:";
-    } catch {
-      isHttpsUrl = false;
-    }
-  }
-  if (!isImageDataUrl && !isHttpsUrl) {
-    throw new Error("Thumbnail must be an image data URL or an HTTPS URL");
+    throw new Error("Thumbnail must be a base64 PNG, JPEG, or WebP data URL");
   }
 }
 
@@ -818,6 +892,7 @@ export const claimGuestSession = mutation({
   args: {
     sessionId: v.id("paintingSessions"),
     guestKey: v.string(),
+    guestId: v.optional(v.string()),
   },
   returns: v.union(
     v.literal("claimed"),
@@ -859,6 +934,31 @@ export const claimGuestSession = mutation({
       guestOwnerKey: undefined,
       lastModified: Date.now(),
     });
+
+    // Remove the caller's old guest presence and live stroke rows so no ghost
+    // guest collaborator lingers after transitioning to a signed-in account.
+    const guestId = args.guestId;
+    if (guestId && guestId.length > 0 && guestId.length <= MAX_CLAIM_GUEST_ID_LENGTH) {
+      const [guestPresence, guestLiveStrokes] = await Promise.all([
+        ctx.db
+          .query("userPresence")
+          .withIndex("by_guest_session", (q) =>
+            q.eq("guestId", guestId).eq("sessionId", args.sessionId)
+          )
+          .take(10),
+        ctx.db
+          .query("liveStrokes")
+          .withIndex("by_guest_session", (q) =>
+            q.eq("guestId", guestId).eq("sessionId", args.sessionId)
+          )
+          .take(10),
+      ]);
+      await Promise.all([
+        ...guestPresence.map((row) => ctx.db.delete(row._id)),
+        ...guestLiveStrokes.map((row) => ctx.db.delete(row._id)),
+      ]);
+    }
+
     return "claimed";
   },
 });
@@ -941,7 +1041,7 @@ export const rotateEditLink = mutation({
     guestKey: v.optional(v.string()),
   },
   returns: v.string(),
-  handler: async (ctx, args) => {
+  handler: async (ctx, args): Promise<string> => {
     const session = await ctx.db.get(args.sessionId);
     if (!session || session.deletedAt !== undefined) throw new Error("Session not found");
 
@@ -963,7 +1063,7 @@ export const revokeEditLink = mutation({
     guestKey: v.optional(v.string()),
   },
   returns: v.null(),
-  handler: async (ctx, args) => {
+  handler: async (ctx, args): Promise<null> => {
     const session = await ctx.db.get(args.sessionId);
     if (!session || session.deletedAt !== undefined) throw new Error("Session not found");
 

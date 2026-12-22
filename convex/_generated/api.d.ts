@@ -23,8 +23,6 @@ import type * as layers from "../layers.js";
 import type * as liveStrokes from "../liveStrokes.js";
 import type * as migrations_addDefaultPaintLayers from "../migrations/addDefaultPaintLayers.js";
 import type * as migrations_addInitialTokensToUsers from "../migrations/addInitialTokensToUsers.js";
-import type * as migrations_normalizeLayerOrders from "../migrations/normalizeLayerOrders.js";
-import type * as paintLayer from "../paintLayer.js";
 import type * as paintLayers from "../paintLayers.js";
 import type * as paintingSessions from "../paintingSessions.js";
 import type * as polar from "../polar.js";
@@ -67,8 +65,6 @@ declare const fullApi: ApiFromModules<{
   liveStrokes: typeof liveStrokes;
   "migrations/addDefaultPaintLayers": typeof migrations_addDefaultPaintLayers;
   "migrations/addInitialTokensToUsers": typeof migrations_addInitialTokensToUsers;
-  "migrations/normalizeLayerOrders": typeof migrations_normalizeLayerOrders;
-  paintLayer: typeof paintLayer;
   paintLayers: typeof paintLayers;
   paintingSessions: typeof paintingSessions;
   polar: typeof polar;

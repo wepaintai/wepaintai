@@ -13,6 +13,24 @@ export const aiOperationStatus = v.union(
   v.literal("failed_billed"),
 );
 
+// Strict WebRTC signaling payload validators (SDP offer/answer or ICE candidate).
+export const webrtcSdpData = v.object({
+  type: v.union(v.literal("offer"), v.literal("answer")),
+  sdp: v.string(),
+});
+
+export const webrtcIceCandidateData = v.object({
+  candidate: v.string(),
+  sdpMid: v.optional(v.union(v.string(), v.null())),
+  sdpMLineIndex: v.optional(v.union(v.number(), v.null())),
+  usernameFragment: v.optional(v.union(v.string(), v.null())),
+});
+
+export const webrtcSignalData = v.union(
+  webrtcSdpData,
+  webrtcIceCandidateData,
+);
+
 const schema = defineSchema({
   paintingSessions: defineTable({
     name: v.optional(v.string()),
@@ -86,6 +104,9 @@ const schema = defineSchema({
     strokeOrder: v.number(), // For ordering strokes
     isEraser: v.optional(v.boolean()), // True if this stroke is an eraser stroke
     colorMode: v.optional(v.union(v.literal("solid"), v.literal("rainbow"))), // Color mode for special effects
+    // Coordinate space for strokes on transformed image/AI-image layers:
+    // "layer" = Group-local coordinates; unset/"stage" = legacy stage coordinates.
+    coordSpace: v.optional(v.union(v.literal("stage"), v.literal("layer"))),
   }).index("by_session", ["sessionId", "strokeOrder"]) 
     .index("by_layer", ["sessionId", "layerId", "strokeOrder"]) 
     .index("by_user", ["userId"]),
@@ -169,10 +190,13 @@ const schema = defineSchema({
     fromPeerId: v.string(),
     toPeerId: v.string(),
     type: v.union(v.literal("offer"), v.literal("answer"), v.literal("ice-candidate")),
+    // Kept as v.any() on this ephemeral table so pre-deploy/in-flight rows never
+    // abort schema pushes; sendSignal and getSignals enforce strict webrtcSignalData.
     data: v.any(),
     timestamp: v.number(),
   })
   .index("by_session_to", ["sessionId", "toPeerId"])
+  .index("by_session_to_timestamp", ["sessionId", "toPeerId", "timestamp"])
   .index("by_session_from", ["sessionId", "fromPeerId"])
   .index("by_timestamp", ["timestamp"]),
 
@@ -214,6 +238,10 @@ const schema = defineSchema({
     // Optional only for intents created by the pre-token flow, which can no
     // longer be uploaded to.
     uploadTokenHash: v.optional(v.string()),
+    // SHA-256 (hex) of the session editKey when the intent was authorized via
+    // an edit link (non-owner). Re-checked at upload time so rotating/revoking
+    // the link immediately blocks pending uploads.
+    editKeyHash: v.optional(v.string()),
     // Rate-limit bucket: "user:<id>", "guest:<sessionId>" or "anon:<sessionId>"
     rateKey: v.optional(v.string()),
     // Server-decoded metadata of the uploaded blob, recorded with storageId
@@ -265,6 +293,7 @@ const schema = defineSchema({
     .index("by_generated_image", ["generatedImageId"])
     .index("by_canvas_snapshot", ["canvasSnapshotId"])
     .index("by_status_created", ["status", "createdAt"])
+    .index("by_user_status_created", ["userId", "status", "createdAt"])
     .index("by_output_expires", ["outputExpiresAt"]),
 
   // AI-generated image layers. `storageId` is the backing Convex blob this
@@ -307,6 +336,7 @@ const schema = defineSchema({
     strokeOrder: v.number(),
     isEraser: v.optional(v.boolean()),
     colorMode: v.optional(v.union(v.literal("solid"), v.literal("rainbow"))), // Color mode for special effects
+    coordSpace: v.optional(v.union(v.literal("stage"), v.literal("layer"))),
     deletedAt: v.number(),
     // Optional: groups strokes deleted as part of a clear action
     clearBatchId: v.optional(v.string()),
@@ -385,6 +415,9 @@ const schema = defineSchema({
       )
     ),
     failedAt: v.optional(v.number()),
+    // Cumulative refund tracking for escalating partial -> full Polar refunds.
+    refundedAmount: v.optional(v.number()),
+    refundedTargetTokens: v.optional(v.number()),
   }).index("by_user", ["userId"])
     .index("by_checkout", ["checkoutId"])
     .index("by_status_next_check_created", ["status", "nextCheckAt", "createdAt"]),
@@ -425,6 +458,7 @@ const schema = defineSchema({
   }).index("by_session", ["sessionId"])
     .index("by_merged_storage", ["mergedImageStorageId"])
     .index("by_status_created", ["status", "createdAt"])
+    .index("by_user_status_created", ["userId", "status", "createdAt"])
     .index("by_output_expires", ["outputExpiresAt"]),
 
   // Background removal requests: the operation row that keys the token debit,
@@ -451,6 +485,7 @@ const schema = defineSchema({
   }).index("by_session", ["sessionId"])
     .index("by_result_storage", ["resultStorageId"])
     .index("by_status_created", ["status", "createdAt"])
+    .index("by_user_status_created", ["userId", "status", "createdAt"])
     .index("by_output_expires", ["outputExpiresAt"]),
 });
 

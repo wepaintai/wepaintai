@@ -3,10 +3,12 @@ import { internal } from "./_generated/api";
 
 const crons = cronJobs();
 
-// Clean up stale live strokes every 30 seconds
+// Clean up stale live strokes every 5 minutes (real-time previews run over
+// WebRTC P2P while Convex liveStrokes is disabled in the main editor, reducing
+// daily cron churn 10x while still sweeping any legacy/fallback rows).
 crons.interval(
   "cleanup stale live strokes",
-  { seconds: 30 },
+  { minutes: 5 },
   internal.liveStrokes.cleanupStaleLiveStrokes,
   {}
 );

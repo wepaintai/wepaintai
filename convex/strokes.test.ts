@@ -3,6 +3,7 @@ import { afterEach, describe, expect, test, vi } from 'vitest'
 import { api } from './_generated/api'
 import type { Id } from './_generated/dataModel'
 import schema from './schema'
+import { MAX_BRUSH_SIZE, MAX_COLOR_LENGTH, MAX_STROKE_POINTS, MAX_STROKES_AFTER } from './strokes'
 import { modules } from './test.setup'
 
 function createTestBackend() {
@@ -292,5 +293,202 @@ describe('strokes undo/redo integrity', () => {
       expect(result.session).not.toHaveProperty('clearHistory')
       expect(result.session).not.toHaveProperty('redoStack')
     }
+  })
+
+  test('addStroke and updateLiveStroke validate points, brushSize, opacity, and string lengths', async () => {
+    const { asOwner, sessionId } = await seedOwnedSession()
+    const base = { sessionId, ...strokePayload('#111') }
+
+    await expect(asOwner.mutation(api.strokes.addStroke, { ...base, points: [] })).rejects.toThrow(
+      `between 1 and ${MAX_STROKE_POINTS}`,
+    )
+    const tooManyPoints = Array.from({ length: MAX_STROKE_POINTS + 1 }, (_, i) => ({ x: i, y: i }))
+    await expect(
+      asOwner.mutation(api.strokes.addStroke, { ...base, points: tooManyPoints }),
+    ).rejects.toThrow(`between 1 and ${MAX_STROKE_POINTS}`)
+    await expect(
+      asOwner.mutation(api.strokes.addStroke, { ...base, points: [{ x: Number.NaN, y: 1 }] }),
+    ).rejects.toThrow('finite')
+    await expect(
+      asOwner.mutation(api.strokes.addStroke, {
+        ...base,
+        points: [{ x: 1, y: 1, pressure: Number.POSITIVE_INFINITY }],
+      }),
+    ).rejects.toThrow('finite')
+    await expect(
+      asOwner.mutation(api.strokes.addStroke, { ...base, brushSize: 0 }),
+    ).rejects.toThrow('Brush size')
+    await expect(
+      asOwner.mutation(api.strokes.addStroke, { ...base, brushSize: MAX_BRUSH_SIZE + 1 }),
+    ).rejects.toThrow('Brush size')
+    await expect(
+      asOwner.mutation(api.strokes.addStroke, { ...base, opacity: -0.1 }),
+    ).rejects.toThrow('Opacity')
+    await expect(
+      asOwner.mutation(api.strokes.addStroke, { ...base, opacity: 1.1 }),
+    ).rejects.toThrow('Opacity')
+    await expect(
+      asOwner.mutation(api.strokes.addStroke, {
+        ...base,
+        brushColor: 'c'.repeat(MAX_COLOR_LENGTH + 1),
+      }),
+    ).rejects.toThrow('Brush color')
+    await expect(
+      asOwner.mutation(api.strokes.addStroke, {
+        ...base,
+        userColor: 'u'.repeat(MAX_COLOR_LENGTH + 1),
+      }),
+    ).rejects.toThrow('User color')
+
+    // updateLiveStroke enforces the same payload bounds plus userName length
+    await expect(
+      asOwner.mutation(api.liveStrokes.updateLiveStroke, {
+        sessionId,
+        userColor: '#000',
+        userName: 'Alice',
+        points: [],
+        brushColor: '#000',
+        brushSize: 5,
+        opacity: 1,
+      }),
+    ).rejects.toThrow(`between 1 and ${MAX_STROKE_POINTS}`)
+    await expect(
+      asOwner.mutation(api.liveStrokes.updateLiveStroke, {
+        sessionId,
+        userColor: '#000',
+        userName: 'x'.repeat(101),
+        points: [{ x: 1, y: 1 }],
+        brushColor: '#000',
+        brushSize: 5,
+        opacity: 1,
+      }),
+    ).rejects.toThrow('userName is too long')
+  })
+
+  test('restoreLastDeletedStroke loops past stale missing entries and deleted layers to restore the next valid stroke', async () => {
+    const backend = await seedOwnedSession()
+    const { t, asOwner, sessionId } = backend
+
+    const layer1 = await asOwner.mutation(api.paintLayers.ensureDefaultPaintLayer, { sessionId })
+    const layer2 = await asOwner.mutation(api.paintLayers.createPaintLayer, {
+      sessionId,
+      name: 'Layer 2',
+    })
+    const layer3 = await asOwner.mutation(api.paintLayers.createPaintLayer, {
+      sessionId,
+      name: 'Layer 3',
+    })
+
+    // Draw C on layer3 (layer deleted directly), B on layer2 (deleted via deletePaintLayer),
+    // and A on layer1 (kept) so that after 3 undos redoStack is [A, B, C] (top = C).
+    await asOwner.mutation(api.strokes.addStroke, {
+      sessionId,
+      layerId: layer3,
+      ...strokePayload('C'),
+    })
+    await asOwner.mutation(api.strokes.addStroke, {
+      sessionId,
+      layerId: layer2,
+      ...strokePayload('B'),
+    })
+    await asOwner.mutation(api.strokes.addStroke, {
+      sessionId,
+      layerId: layer1,
+      ...strokePayload('A'),
+    })
+
+    // Undo all 3: undo A -> [A], undo B -> [A, B], undo C -> [A, B, C] (top = C)
+    expect(await asOwner.mutation(api.strokes.removeLastStroke, { sessionId })).toBe(true)
+    expect(await asOwner.mutation(api.strokes.removeLastStroke, { sessionId })).toBe(true)
+    expect(await asOwner.mutation(api.strokes.removeLastStroke, { sessionId })).toBe(true)
+
+    // Delete layer2 normally (removes B's deletedStrokes row, leaving stale redoStack ref)
+    await asOwner.mutation(api.paintLayers.deletePaintLayer, { layerId: layer2 })
+    // Delete layer3 row directly (leaving C's deletedStrokes row pointing to missing layerId)
+    await t.run(async (ctx) => {
+      await ctx.db.delete(layer3)
+    })
+
+    // A single Redo skips C (missing layerId, cleaning up its deletedStroke row) and B (missing row), restoring A!
+    expect(await asOwner.mutation(api.strokes.restoreLastDeletedStroke, { sessionId })).toBe(true)
+    expect(await liveColors(backend)).toEqual(['A'])
+
+    const leftoverDeleted = await t.run((ctx) =>
+      ctx.db
+        .query('deletedStrokes')
+        .withIndex('by_session_deleted', (q) => q.eq('sessionId', sessionId))
+        .collect(),
+    )
+    expect(leftoverDeleted).toHaveLength(0)
+    expect(await asOwner.mutation(api.strokes.restoreLastDeletedStroke, { sessionId })).toBe(false)
+  })
+
+  test('deleteStroke does not leak unreachable deletedStrokes rows and getStrokesAfter is capped at 500', async () => {
+    const { t, asOwner, sessionId } = await seedOwnedSession()
+    const strokeId = await asOwner.mutation(api.strokes.addStroke, {
+      sessionId,
+      ...strokePayload('#abc'),
+    })
+
+    expect(await asOwner.mutation(api.strokes.deleteStroke, { strokeId })).toBe(true)
+    const deletedRows = await t.run((ctx) =>
+      ctx.db
+        .query('deletedStrokes')
+        .withIndex('by_session_deleted', (q) => q.eq('sessionId', sessionId))
+        .collect(),
+    )
+    expect(deletedRows).toHaveLength(0)
+
+    // Seed > 500 strokes and verify getStrokesAfter returns at most 500
+    await t.run(async (ctx) => {
+      for (let i = 1; i <= MAX_STROKES_AFTER + 25; i++) {
+        await ctx.db.insert('strokes', {
+          sessionId,
+          userColor: '#000',
+          points: [{ x: i, y: i }],
+          brushColor: '#000',
+          brushSize: 2,
+          opacity: 1,
+          strokeOrder: i,
+        })
+      }
+    })
+    const incremental = await asOwner.query(api.strokes.getStrokesAfter, {
+      sessionId,
+      afterStrokeOrder: 0,
+    })
+    expect(incremental).toHaveLength(MAX_STROKES_AFTER)
+    expect(
+      await asOwner.query(api.strokes.getStrokesAfter, {
+        sessionId,
+        afterStrokeOrder: Number.NaN,
+      }),
+    ).toEqual([])
+  })
+
+  test('persists optional coordSpace on strokes and preserves it across undo/redo', async () => {
+    const backend = await seedOwnedSession()
+    const { asOwner, sessionId } = backend
+
+    await asOwner.mutation(api.strokes.addStroke, {
+      sessionId,
+      ...strokePayload('#123456'),
+      coordSpace: 'layer',
+    })
+    await asOwner.mutation(api.strokes.addStroke, {
+      sessionId,
+      ...strokePayload('#654321'),
+    })
+
+    const initial = await asOwner.query(api.strokes.getSessionStrokes, { sessionId })
+    expect(initial.map((s) => s.coordSpace)).toEqual(['layer', undefined])
+
+    expect(await asOwner.mutation(api.strokes.removeLastStroke, { sessionId })).toBe(true)
+    expect(await asOwner.mutation(api.strokes.removeLastStroke, { sessionId })).toBe(true)
+    expect(await asOwner.mutation(api.strokes.restoreLastDeletedStroke, { sessionId })).toBe(true)
+
+    const restored = await asOwner.query(api.strokes.getSessionStrokes, { sessionId })
+    expect(restored).toHaveLength(1)
+    expect(restored[0].coordSpace).toBe('layer')
   })
 })

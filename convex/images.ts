@@ -28,6 +28,11 @@ import {
   resolveAIOutputOwner,
   transferAIOutputToLayer,
 } from "./storageLifecycle";
+import {
+  normalizeUnifiedLayerOrders,
+  reorderUnifiedLayer,
+  validateLayerTransformFields,
+} from "./layers";
 
 // ---------------------------------------------------------------------------
 // Image upload flow (AUD-009)
@@ -98,6 +103,11 @@ async function checkIntentForUpload(
   if (!session || session.deletedAt !== undefined) {
     return { ok: false, status: 404, error: "Session not found" };
   }
+  if (intent.editKeyHash !== undefined) {
+    if (!session.editKey || !keysMatch(intent.editKeyHash, sha256Hex(session.editKey))) {
+      return { ok: false, status: 403, error: "Edit link is no longer valid" };
+    }
+  }
   return null;
 }
 
@@ -142,6 +152,11 @@ export const createUploadIntent = mutation({
       );
     }
 
+    const isOwner =
+      (!!user && session.createdBy === user._id) ||
+      (!!session.guestOwnerKey && !!args.guestKey && keysMatch(session.guestOwnerKey, args.guestKey));
+    const editKeyHash = !isOwner && session.editKey ? sha256Hex(session.editKey) : undefined;
+
     const uploadToken = generateUploadToken();
     const expiresAt = now + UPLOAD_INTENT_TTL_MS;
     const intentId = await ctx.db.insert("imageUploadIntents", {
@@ -150,6 +165,7 @@ export const createUploadIntent = mutation({
       createdAt: now,
       expiresAt,
       uploadTokenHash: sha256Hex(uploadToken),
+      editKeyHash,
       rateKey,
     });
     return { intentId, uploadToken, expiresAt, maxBytes: MAX_UPLOAD_BYTES };
@@ -482,7 +498,7 @@ export const getSessionImages = query({
     // Authorization: allow if public, owner, guest owner, or valid editKey
     const session = await ctx.db.get(args.sessionId);
     if (!(await canReadSession(ctx, session, args.guestKey, args.editKey))) {
-      return [] as any[];
+      return [];
     }
     // Fetch uploaded and AI-generated images in parallel
     const [uploadedImages, aiImages] = await Promise.all([
@@ -508,19 +524,22 @@ export const getSessionImages = query({
         })
       ),
       Promise.all(
-        aiImages.map(async (image) => ({
-          ...image,
-          _id: image._id as any, // Keep the original AI image ID
-          url: image.storageId
+        aiImages.map(async (image) => {
+          const resolvedUrl = image.storageId
             ? (await ctx.storage.getUrl(image.storageId)) ?? image.imageUrl
-            : image.imageUrl,
-          type: "ai-generated" as const,
-          // Map to match uploaded image structure
-          storageId: (image.storageId ?? null) as any,
-          filename: "ai-generated.png",
-          mimeType: "image/png",
-          userId: undefined,
-        }))
+            : image.imageUrl;
+          return {
+            ...image,
+            imageUrl: resolvedUrl,
+            url: resolvedUrl,
+            type: "ai-generated" as const,
+            // Map to match uploaded image structure
+            storageId: image.storageId ?? null,
+            filename: "ai-generated.png",
+            mimeType: "image/png",
+            userId: undefined,
+          };
+        })
       ),
     ]);
 
@@ -553,22 +572,11 @@ export const updateImageTransform = mutation({
     const session = await ctx.db.get(image.sessionId);
     if (!session) throw new Error("Session not found");
     await assertCanModifySession(ctx, session, guestKey, { editKey });
-    
-    // Only update provided fields
-    const updateFields: any = {};
-    if (updates.x !== undefined) updateFields.x = updates.x;
-    if (updates.y !== undefined) updateFields.y = updates.y;
-    if (updates.scale !== undefined) {
-      updateFields.scale = updates.scale;
-      updateFields.scaleX = updates.scale;
-      updateFields.scaleY = updates.scale;
-    }
-    if (updates.scaleX !== undefined) updateFields.scaleX = updates.scaleX;
-    if (updates.scaleY !== undefined) updateFields.scaleY = updates.scaleY;
-    if (updates.rotation !== undefined) updateFields.rotation = updates.rotation;
-    if (updates.opacity !== undefined) updateFields.opacity = updates.opacity;
 
-    await ctx.db.patch(imageId, updateFields);
+    const updateFields = validateLayerTransformFields(updates);
+    if (Object.keys(updateFields).length > 0) {
+      await ctx.db.patch(imageId, updateFields);
+    }
   },
 });
 
@@ -595,26 +603,15 @@ export const updateAIImageTransform = mutation({
     const session = await ctx.db.get(image.sessionId);
     if (!session) throw new Error("Session not found");
     await assertCanModifySession(ctx, session, guestKey, { editKey });
-    
-    // Only update provided fields
-    const updateFields: any = {};
-    if (updates.x !== undefined) updateFields.x = updates.x;
-    if (updates.y !== undefined) updateFields.y = updates.y;
-    if (updates.scale !== undefined) {
-      updateFields.scale = updates.scale;
-      updateFields.scaleX = updates.scale;
-      updateFields.scaleY = updates.scale;
-    }
-    if (updates.scaleX !== undefined) updateFields.scaleX = updates.scaleX;
-    if (updates.scaleY !== undefined) updateFields.scaleY = updates.scaleY;
-    if (updates.rotation !== undefined) updateFields.rotation = updates.rotation;
-    if (updates.opacity !== undefined) updateFields.opacity = updates.opacity;
 
-    await ctx.db.patch(imageId, updateFields);
+    const updateFields = validateLayerTransformFields(updates);
+    if (Object.keys(updateFields).length > 0) {
+      await ctx.db.patch(imageId, updateFields);
+    }
   },
 });
 
-// Update image layer order
+// Update image layer order (delegates to unified layer reordering)
 export const updateImageLayerOrder = mutation({
   args: {
     imageId: v.id("uploadedImages"),
@@ -629,59 +626,12 @@ export const updateImageLayerOrder = mutation({
     if (!session) throw new Error("Session not found");
     await assertCanModifySession(ctx, session, args.guestKey, { editKey: args.editKey });
 
-    // Get all images (uploaded and AI) for the session to maintain unique ordering
-    const uploadedImages = await ctx.db
-      .query("uploadedImages")
-      .withIndex("by_session", (q) => q.eq("sessionId", image.sessionId))
-      .collect();
-    
-    const aiImages = await ctx.db
-      .query("aiGeneratedImages")
-      .withIndex("by_session", (q) => q.eq("sessionId", image.sessionId))
-      .collect();
-
-    // Combine all images and sort by current order
-    const allImages = [
-      ...uploadedImages.map(img => ({ ...img, type: 'uploaded' as const })),
-      ...aiImages.map(img => ({ ...img, type: 'ai' as const }))
-    ].sort((a, b) => a.layerOrder - b.layerOrder);
-
-    // Find current position
-    const currentIndex = allImages.findIndex(img => 
-      img.type === 'uploaded' && img._id === args.imageId
-    );
-    
-    if (currentIndex === -1) throw new Error("Image not found in layer order");
-    
-    // Calculate target index based on newLayerOrder
-    let targetIndex = 0;
-    for (let i = 0; i < allImages.length; i++) {
-      if (allImages[i].layerOrder >= args.newLayerOrder && i !== currentIndex) {
-        targetIndex = i;
-        break;
-      }
-      targetIndex = i + 1;
-    }
-    
-    // If moving down, adjust target index
-    if (targetIndex > currentIndex) {
-      targetIndex--;
-    }
-    
-    // Reorder array
-    const reorderedImages = [...allImages];
-    const [movedImage] = reorderedImages.splice(currentIndex, 1);
-    reorderedImages.splice(targetIndex, 0, movedImage);
-    
-    // Update all images with new sequential order values
-    await Promise.all(
-      reorderedImages.map((img, index) => {
-        if (img.type === 'uploaded') {
-          return ctx.db.patch(img._id as Id<"uploadedImages">, { layerOrder: index });
-        } else {
-          return ctx.db.patch(img._id as Id<"aiGeneratedImages">, { layerOrder: index });
-        }
-      })
+    await reorderUnifiedLayer(
+      ctx,
+      image.sessionId,
+      args.imageId,
+      args.newLayerOrder,
+      "newLayerOrder",
     );
   },
 });
@@ -727,50 +677,15 @@ export const deleteImage = mutation({
     await ctx.db.delete(args.imageId);
     await deleteStorageIfUnreferenced(ctx, image.storageId);
 
-    // Get all remaining images (both uploaded and AI) to properly reorder
-    const remainingUploadedImages = await ctx.db
-      .query("uploadedImages")
-      .withIndex("by_session", (q) => q.eq("sessionId", image.sessionId))
-      .collect();
-
-    const aiImages = await ctx.db
-      .query("aiGeneratedImages")
-      .withIndex("by_session", (q) => q.eq("sessionId", image.sessionId))
-      .collect();
-    
-    // Get paint layer order
-    const paintLayerOrder = session?.paintLayerOrder ?? 0;
-    
-    // Combine all layers and filter out the deleted one
-    const allLayers = [
-      { id: 'paint', type: 'paint' as const, layerOrder: paintLayerOrder },
-      ...remainingUploadedImages.map(img => ({ ...img, type: 'uploaded' as const })),
-      ...aiImages.map(img => ({ ...img, type: 'ai' as const }))
-    ].sort((a, b) => a.layerOrder - b.layerOrder);
-    
-    // Reassign sequential orders
-    await Promise.all(
-      allLayers.map(async (layer, index) => {
-        if (layer.layerOrder !== index) {
-          if (layer.type === 'paint') {
-            await ctx.db.patch(image.sessionId, {
-              paintLayerOrder: index,
-            });
-          } else if (layer.type === 'uploaded') {
-            await ctx.db.patch(layer._id as Id<"uploadedImages">, { layerOrder: index });
-          } else {
-            await ctx.db.patch(layer._id as Id<"aiGeneratedImages">, { layerOrder: index });
-          }
-        }
-      })
-    );
+    // Normalize layer order across ALL 3 tables so no cross-table collisions occur
+    await normalizeUnifiedLayerOrders(ctx, image.sessionId);
   },
 });
 
-const CLEANUP_BATCH_SIZE = 100;
+export const UPLOAD_INTENT_CLEANUP_BUDGET = 50;
 
-// Cron cleanup for upload intents, in bounded batches (reschedules itself
-// while work remains):
+// Cron cleanup for upload intents, bounded to a shared total budget of 50
+// intents per run (reschedules itself while work remains):
 // 1. Expired, unconsumed intents: delete the uploaded blob (if any) and mark
 //    the intent abandoned, in one transaction. The row itself is kept until
 //    the rate-limit window has passed so it still counts toward the limit.
@@ -781,15 +696,16 @@ const CLEANUP_BATCH_SIZE = 100;
 export const cleanupExpiredUploadIntents = internalMutation({
   args: {},
   returns: v.object({ abandoned: v.number(), purged: v.number() }),
-  handler: async (ctx) => {
+  handler: async (ctx): Promise<{ abandoned: number; purged: number }> => {
     const now = Date.now();
+    let remaining = UPLOAD_INTENT_CLEANUP_BUDGET;
 
     const expiredOpen = await ctx.db
       .query("imageUploadIntents")
       .withIndex("by_open_expires", (q) =>
         q.eq("consumedAt", undefined).lt("expiresAt", now),
       )
-      .take(CLEANUP_BATCH_SIZE);
+      .take(remaining);
     for (const intent of expiredOpen) {
       // Clear the intent's reference first so reference counting excludes it
       await ctx.db.patch(intent._id, {
@@ -799,28 +715,32 @@ export const cleanupExpiredUploadIntents = internalMutation({
       });
       await deleteStorageIfUnreferenced(ctx, intent.storageId);
     }
+    remaining -= expiredOpen.length;
 
-    const stale = await ctx.db
-      .query("imageUploadIntents")
-      .withIndex("by_expires", (q) =>
-        q.lt("expiresAt", now - UPLOAD_RATE_WINDOW_MS),
-      )
-      .take(CLEANUP_BATCH_SIZE);
-    for (const intent of stale) {
-      await ctx.db.delete(intent._id);
-      if (intent.consumedAt === undefined) {
-        await deleteStorageIfUnreferenced(ctx, intent.storageId);
+    let purged = 0;
+    let staleHitLimit = false;
+    if (remaining > 0) {
+      const stale = await ctx.db
+        .query("imageUploadIntents")
+        .withIndex("by_expires", (q) =>
+          q.lt("expiresAt", now - UPLOAD_RATE_WINDOW_MS),
+        )
+        .take(remaining);
+      for (const intent of stale) {
+        await ctx.db.delete(intent._id);
+        if (intent.consumedAt === undefined) {
+          await deleteStorageIfUnreferenced(ctx, intent.storageId);
+        }
       }
+      purged = stale.length;
+      staleHitLimit = stale.length === remaining;
     }
 
-    if (
-      expiredOpen.length === CLEANUP_BATCH_SIZE ||
-      stale.length === CLEANUP_BATCH_SIZE
-    ) {
+    if (expiredOpen.length === UPLOAD_INTENT_CLEANUP_BUDGET || staleHitLimit) {
       await ctx.scheduler.runAfter(0, internal.images.cleanupExpiredUploadIntents, {});
     }
 
-    return { abandoned: expiredOpen.length, purged: stale.length };
+    return { abandoned: expiredOpen.length, purged };
   },
 });
 
@@ -840,7 +760,7 @@ export const getAIGeneratedImages = query({
       .query("aiGeneratedImages")
       .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
       .collect();
-    
+
     const resolved = await Promise.all(
       aiImages.map(async (image) => ({
         ...image,
@@ -853,7 +773,7 @@ export const getAIGeneratedImages = query({
   },
 });
 
-// Update AI image layer order
+// Update AI image layer order (delegates to unified layer reordering)
 export const updateAIImageLayerOrder = mutation({
   args: {
     imageId: v.id("aiGeneratedImages"),
@@ -868,59 +788,12 @@ export const updateAIImageLayerOrder = mutation({
     if (!session) throw new Error("Session not found");
     await assertCanModifySession(ctx, session, args.guestKey, { editKey: args.editKey });
 
-    // Get all images (uploaded and AI) for the session to maintain unique ordering
-    const uploadedImages = await ctx.db
-      .query("uploadedImages")
-      .withIndex("by_session", (q) => q.eq("sessionId", image.sessionId))
-      .collect();
-    
-    const aiImages = await ctx.db
-      .query("aiGeneratedImages")
-      .withIndex("by_session", (q) => q.eq("sessionId", image.sessionId))
-      .collect();
-
-    // Combine all images and sort by current order
-    const allImages = [
-      ...uploadedImages.map(img => ({ ...img, type: 'uploaded' as const })),
-      ...aiImages.map(img => ({ ...img, type: 'ai' as const }))
-    ].sort((a, b) => a.layerOrder - b.layerOrder);
-
-    // Find current position
-    const currentIndex = allImages.findIndex(img => 
-      img.type === 'ai' && img._id === args.imageId
-    );
-    
-    if (currentIndex === -1) throw new Error("AI image not found in layer order");
-    
-    // Calculate target index based on newLayerOrder
-    let targetIndex = 0;
-    for (let i = 0; i < allImages.length; i++) {
-      if (allImages[i].layerOrder >= args.newLayerOrder && i !== currentIndex) {
-        targetIndex = i;
-        break;
-      }
-      targetIndex = i + 1;
-    }
-    
-    // If moving down, adjust target index
-    if (targetIndex > currentIndex) {
-      targetIndex--;
-    }
-    
-    // Reorder array
-    const reorderedImages = [...allImages];
-    const [movedImage] = reorderedImages.splice(currentIndex, 1);
-    reorderedImages.splice(targetIndex, 0, movedImage);
-    
-    // Update all images with new sequential order values
-    await Promise.all(
-      reorderedImages.map((img, index) => {
-        if (img.type === 'uploaded') {
-          return ctx.db.patch(img._id as Id<"uploadedImages">, { layerOrder: index });
-        } else {
-          return ctx.db.patch(img._id as Id<"aiGeneratedImages">, { layerOrder: index });
-        }
-      })
+    await reorderUnifiedLayer(
+      ctx,
+      image.sessionId,
+      args.imageId,
+      args.newLayerOrder,
+      "newLayerOrder",
     );
   },
 });
@@ -969,42 +842,7 @@ export const deleteAIImage = mutation({
     await ctx.db.delete(args.imageId);
     await deleteStorageIfUnreferenced(ctx, image.storageId);
 
-    // Get all remaining images (both uploaded and AI) to properly reorder
-    const uploadedImages = await ctx.db
-      .query("uploadedImages")
-      .withIndex("by_session", (q) => q.eq("sessionId", image.sessionId))
-      .collect();
-
-    const remainingAIImages = await ctx.db
-      .query("aiGeneratedImages")
-      .withIndex("by_session", (q) => q.eq("sessionId", image.sessionId))
-      .collect();
-    
-    // Get paint layer order
-    const paintLayerOrder = session?.paintLayerOrder ?? 0;
-    
-    // Combine all layers and filter out the deleted one
-    const allLayers = [
-      { id: 'paint', type: 'paint' as const, layerOrder: paintLayerOrder },
-      ...uploadedImages.map(img => ({ ...img, type: 'uploaded' as const })),
-      ...remainingAIImages.map(img => ({ ...img, type: 'ai' as const }))
-    ].sort((a, b) => a.layerOrder - b.layerOrder);
-    
-    // Reassign sequential orders
-    await Promise.all(
-      allLayers.map(async (layer, index) => {
-        if (layer.layerOrder !== index) {
-          if (layer.type === 'paint') {
-            await ctx.db.patch(image.sessionId, {
-              paintLayerOrder: index,
-            });
-          } else if (layer.type === 'uploaded') {
-            await ctx.db.patch(layer._id as Id<"uploadedImages">, { layerOrder: index });
-          } else {
-            await ctx.db.patch(layer._id as Id<"aiGeneratedImages">, { layerOrder: index });
-          }
-        }
-      })
-    );
+    // Normalize layer order across ALL 3 tables so no cross-table collisions occur
+    await normalizeUnifiedLayerOrders(ctx, image.sessionId);
   },
 });

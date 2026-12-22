@@ -32,13 +32,16 @@ http.route({
       const body = JSON.parse(raw);
       const isShortString = (value: unknown): value is string =>
         typeof value === "string" && value.length > 0 && value.length <= 256;
+      const isValidLeaveToken = (value: unknown): value is string =>
+        typeof value === "string" && /^[0-9a-f]{48}$/.test(value);
       // The leave token proves the beacon comes from the presence owner (it
       // is returned only to that client by updatePresence). Payloads without
-      // one, including old clients' {userId, guestId}, are ignored.
+      // a well-formed 48-char hex token (including old {userId, guestId}
+      // payloads) are ignored before invoking the mutation.
       if (
         isShortString(body?.sessionId) &&
         isShortString(body?.presenceId) &&
-        isShortString(body?.leaveToken)
+        isValidLeaveToken(body?.leaveToken)
       ) {
         await ctx.runMutation(internal.presence.beaconLeave, {
           sessionId: body.sessionId,

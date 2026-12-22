@@ -1,6 +1,7 @@
 import { convexTest } from 'convex-test'
 import { describe, expect, test } from 'vitest'
 import { api } from './_generated/api'
+import { MAX_GUEST_ID_LENGTH, MAX_SESSION_PRESENCE } from './presence'
 import schema from './schema'
 import { modules } from './test.setup'
 
@@ -157,5 +158,111 @@ describe('guest identity is not exposed to other clients', () => {
     })
     await beacon(t, { sessionId, presenceId: publicId, leaveToken: publicId })
     expect(await counts(t)).toEqual({ presence: 1, live: 1 })
+  })
+})
+
+describe('presence validation, session cap, and beacon leaveToken format', () => {
+  test('rejects non-finite cursor coordinates and oversized guestId', async () => {
+    const { t, sessionId, asOwner } = await seed()
+
+    await expect(
+      asOwner.mutation(api.presence.updatePresence, {
+        sessionId,
+        ...presenceArgs('Owner'),
+        cursorX: Number.NaN,
+      }),
+    ).rejects.toThrow('finite numbers')
+    await expect(
+      asOwner.mutation(api.presence.updatePresence, {
+        sessionId,
+        ...presenceArgs('Owner'),
+        cursorY: Number.POSITIVE_INFINITY,
+      }),
+    ).rejects.toThrow('finite numbers')
+    await expect(
+      t.mutation(api.presence.updatePresence, {
+        sessionId,
+        editKey: EDIT_KEY,
+        guestId: 'g'.repeat(MAX_GUEST_ID_LENGTH + 1),
+        ...presenceArgs('Guest'),
+      }),
+    ).rejects.toThrow('guestId is too long')
+  })
+
+  test('caps active presence rows per session at 100 and bounds getSessionPresence', async () => {
+    const { t, sessionId, asOwner } = await seed()
+    const now = Date.now()
+
+    await t.run(async (ctx) => {
+      for (let i = 0; i < MAX_SESSION_PRESENCE; i++) {
+        await ctx.db.insert('userPresence', {
+          sessionId,
+          guestId: `active-guest-${i}`,
+          userColor: '#123456',
+          userName: `Guest ${i}`,
+          cursorX: i,
+          cursorY: i,
+          isDrawing: false,
+          currentTool: 'brush',
+          lastSeen: now,
+        })
+      }
+    })
+
+    // A brand-new editor beyond the cap returns null without adding a 101st row
+    expect(
+      await asOwner.mutation(api.presence.updatePresence, {
+        sessionId,
+        ...presenceArgs('Owner 101'),
+      }),
+    ).toBeNull()
+    expect((await counts(t)).presence).toBe(MAX_SESSION_PRESENCE)
+
+    // Existing active editor can still update their own row
+    const existingUpdate = await t.mutation(api.presence.updatePresence, {
+      sessionId,
+      editKey: EDIT_KEY,
+      guestId: 'active-guest-0',
+      ...presenceArgs('Guest 0 Updated'),
+      cursorX: 99,
+    })
+    expect(existingUpdate).not.toBeNull()
+
+    // getSessionPresence is bounded at MAX_SESSION_PRESENCE even if extra rows exist
+    await t.run(async (ctx) => {
+      await ctx.db.insert('userPresence', {
+        sessionId,
+        guestId: 'extra-seeded',
+        userColor: '#000',
+        userName: 'Extra',
+        cursorX: 0,
+        cursorY: 0,
+        isDrawing: false,
+        currentTool: 'brush',
+        lastSeen: now,
+      })
+    })
+    const active = await asOwner.query(api.presence.getSessionPresence, { sessionId })
+    expect(active).toHaveLength(MAX_SESSION_PRESENCE)
+  })
+
+  test('POST /presence/leave ignores malformed leaveToken formats', async () => {
+    const { t, sessionId, asOwner } = await seed()
+    const owner = await asOwner.mutation(api.presence.updatePresence, {
+      sessionId,
+      ...presenceArgs('Owner'),
+    })
+    expect(owner).not.toBeNull()
+
+    // Malformed tokens (wrong length, uppercase hex, non-hex) are silently ignored with 200
+    for (const badToken of [
+      'short',
+      'F'.repeat(48),
+      'z'.repeat(48),
+      `${owner!.leaveToken}0`,
+    ]) {
+      await beacon(t, { sessionId, presenceId: owner!.presenceId, leaveToken: badToken })
+    }
+    expect((await counts(t)).presence).toBe(1)
   })
 })

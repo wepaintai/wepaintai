@@ -2,6 +2,7 @@ import { convexTest } from 'convex-test'
 import { describe, expect, test } from 'vitest'
 import { api } from './_generated/api'
 import type { Id } from './_generated/dataModel'
+import { MAX_LAYER_NAME_LENGTH, MAX_PAINT_LAYERS_PER_SESSION } from './paintLayers'
 import schema from './schema'
 import { modules } from './test.setup'
 
@@ -181,17 +182,6 @@ describe('paint layer authorization policy', () => {
     await expectUnauthorized(outsider.mutation(api.paintLayers.ensureDefaultPaintLayer, {
       sessionId,
     }))
-    await expectUnauthorized(outsider.mutation(api.paintLayer.updatePaintLayerOrder, {
-      sessionId,
-      newLayerOrder: 2,
-    }))
-    await expectUnauthorized(outsider.mutation(api.paintLayer.updatePaintLayerVisibility, {
-      sessionId,
-      visible: false,
-    }))
-    await expectUnauthorized(outsider.mutation(api.paintLayer.normalizeLayerOrders, {
-      sessionId,
-    }))
     await expectUnauthorized(outsider.mutation(api.layers.reorderLayer, {
       sessionId,
       layerId: layerIds[0],
@@ -350,5 +340,223 @@ describe('layer mutation session boundaries', () => {
       { name: 'Layer 1', opacity: 1, order: 0 },
       { name: 'Layer 2', opacity: 1, order: 1 },
     ])
+  })
+})
+
+describe('unified layer ordering, validation, and deletedStrokes integrity', () => {
+  test('reorderLayer rejects NaN, Infinity, and non-integer orders and assigns clean 0..n-1 across all 3 tables', async () => {
+    const ownerAuthId = 'reorder-owner'
+    const { t, sessionId, layerIds } = await seedLayerSession({ ownerAuthId, layerCount: 2 })
+    const asOwner = t.withIdentity({ subject: ownerAuthId })
+
+    const { uploadedId, aiId } = await t.run(async (ctx) => {
+      const storageId = await ctx.storage.store(new Blob(['img']))
+      const uploadedId = await ctx.db.insert('uploadedImages', {
+        sessionId,
+        storageId,
+        filename: 'a.png',
+        mimeType: 'image/png',
+        width: 100,
+        height: 100,
+        x: 0,
+        y: 0,
+        scale: 1,
+        rotation: 0,
+        opacity: 1,
+        layerOrder: 2,
+      })
+      const aiId = await ctx.db.insert('aiGeneratedImages', {
+        sessionId,
+        imageUrl: 'https://example.com/ai.png',
+        width: 100,
+        height: 100,
+        x: 0,
+        y: 0,
+        scale: 1,
+        rotation: 0,
+        opacity: 1,
+        layerOrder: 3,
+        createdAt: Date.now(),
+      })
+      return { uploadedId, aiId }
+    })
+
+    for (const badOrder of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 1.5]) {
+      await expect(
+        asOwner.mutation(api.layers.reorderLayer, { sessionId, layerId: layerIds[0], newOrder: badOrder }),
+      ).rejects.toThrow('finite integer')
+      await expect(
+        asOwner.mutation(api.paintLayers.reorderPaintLayer, { layerId: layerIds[0], newOrder: badOrder }),
+      ).rejects.toThrow('finite integer')
+      await expect(
+        asOwner.mutation(api.images.updateImageLayerOrder, { imageId: uploadedId, newLayerOrder: badOrder }),
+      ).rejects.toThrow('finite integer')
+      await expect(
+        asOwner.mutation(api.images.updateAIImageLayerOrder, { imageId: aiId, newLayerOrder: badOrder }),
+      ).rejects.toThrow('finite integer')
+    }
+
+    // Move AI image (order 3) to bottom (index 0)
+    await asOwner.mutation(api.layers.reorderLayer, {
+      sessionId,
+      layerId: aiId,
+      newOrder: 0,
+    })
+
+    const orders = await t.run(async (ctx) => ({
+      ai: (await ctx.db.get(aiId))?.layerOrder,
+      p0: (await ctx.db.get(layerIds[0]))?.layerOrder,
+      p1: (await ctx.db.get(layerIds[1]))?.layerOrder,
+      up: (await ctx.db.get(uploadedId))?.layerOrder,
+    }))
+    expect(orders).toEqual({ ai: 0, p0: 1, p1: 2, up: 3 })
+  })
+
+  test('deletePaintLayer and mergePaintLayers normalize all 3 tables without collisions and clean up/re-parent deletedStrokes', async () => {
+    const ownerAuthId = 'unified-delete-owner'
+    const { t, sessionId, layerIds } = await seedLayerSession({ ownerAuthId, layerCount: 3 })
+    const asOwner = t.withIdentity({ subject: ownerAuthId })
+
+    // Place an uploaded image at order 0, shifting paint layers to 1, 2, 3, and AI image at 4
+    const { uploadedId, aiId, deletedOnLayer0, deletedOnLayer1 } = await t.run(async (ctx) => {
+      await ctx.db.patch(layerIds[0], { layerOrder: 1 })
+      await ctx.db.patch(layerIds[1], { layerOrder: 2 })
+      await ctx.db.patch(layerIds[2], { layerOrder: 3 })
+      const storageId = await ctx.storage.store(new Blob(['img']))
+      const uploadedId = await ctx.db.insert('uploadedImages', {
+        sessionId,
+        storageId,
+        filename: 'bg.png',
+        mimeType: 'image/png',
+        width: 100,
+        height: 100,
+        x: 0,
+        y: 0,
+        scale: 1,
+        rotation: 0,
+        opacity: 1,
+        layerOrder: 0,
+      })
+      const aiId = await ctx.db.insert('aiGeneratedImages', {
+        sessionId,
+        imageUrl: 'https://example.com/top.png',
+        width: 100,
+        height: 100,
+        x: 0,
+        y: 0,
+        scale: 1,
+        rotation: 0,
+        opacity: 1,
+        layerOrder: 4,
+        createdAt: Date.now(),
+      })
+      const deletedOnLayer0 = await ctx.db.insert('deletedStrokes', {
+        sessionId,
+        layerId: layerIds[0],
+        userColor: '#000',
+        points: [{ x: 1, y: 1 }],
+        brushColor: '#f00',
+        brushSize: 5,
+        opacity: 1,
+        strokeOrder: 1,
+        deletedAt: Date.now(),
+      })
+      const deletedOnLayer1 = await ctx.db.insert('deletedStrokes', {
+        sessionId,
+        layerId: layerIds[1],
+        userColor: '#000',
+        points: [{ x: 2, y: 2 }],
+        brushColor: '#0f0',
+        brushSize: 5,
+        opacity: 1,
+        strokeOrder: 2,
+        deletedAt: Date.now(),
+      })
+      return { uploadedId, aiId, deletedOnLayer0, deletedOnLayer1 }
+    })
+
+    // Deleting layerIds[0] removes its deletedStrokes and keeps uploadedId at 0 (no collision!)
+    await asOwner.mutation(api.paintLayers.deletePaintLayer, { layerId: layerIds[0] })
+    const afterDelete = await t.run(async (ctx) => ({
+      deletedRow: await ctx.db.get(deletedOnLayer0),
+      orders: [
+        (await ctx.db.get(uploadedId))?.layerOrder,
+        (await ctx.db.get(layerIds[1]))?.layerOrder,
+        (await ctx.db.get(layerIds[2]))?.layerOrder,
+        (await ctx.db.get(aiId))?.layerOrder,
+      ],
+    }))
+    expect(afterDelete.deletedRow).toBeNull()
+    expect(afterDelete.orders).toEqual([0, 1, 2, 3])
+
+    // Merging layerIds[1] into layerIds[2] re-parents deletedOnLayer1 and normalizes 0..2
+    await asOwner.mutation(api.paintLayers.mergePaintLayers, {
+      sourceLayerId: layerIds[1],
+      targetLayerId: layerIds[2],
+    })
+    const afterMerge = await t.run(async (ctx) => ({
+      reparented: await ctx.db.get(deletedOnLayer1),
+      orders: [
+        (await ctx.db.get(uploadedId))?.layerOrder,
+        (await ctx.db.get(layerIds[2]))?.layerOrder,
+        (await ctx.db.get(aiId))?.layerOrder,
+      ],
+    }))
+    expect(afterMerge.reparented?.layerId).toBe(layerIds[2])
+    expect(afterMerge.orders).toEqual([0, 1, 2])
+  })
+
+  test('records createdBy and enforces name length, transform finiteness, and 50-layer cap', async () => {
+    const ownerAuthId = 'layer-cap-owner'
+    const { t, sessionId, layerIds } = await seedLayerSession({ ownerAuthId, layerCount: 0 })
+    const asOwner = t.withIdentity({ subject: ownerAuthId })
+    void layerIds
+
+    const ownerId = await t.run(async (ctx) =>
+      (await ctx.db.query('users').withIndex('by_auth_id', (q) => q.eq('authId', ownerAuthId)).first())!._id,
+    )
+
+    // ensureDefaultPaintLayer records createdBy
+    const defaultId = await asOwner.mutation(api.paintLayers.ensureDefaultPaintLayer, { sessionId })
+    expect((await t.run((ctx) => ctx.db.get(defaultId)))?.createdBy).toBe(ownerId)
+
+    // createPaintLayer records createdBy and validates name
+    await expect(
+      asOwner.mutation(api.paintLayers.createPaintLayer, { sessionId, name: '   ' }),
+    ).rejects.toThrow('cannot be empty')
+    await expect(
+      asOwner.mutation(api.paintLayers.createPaintLayer, {
+        sessionId,
+        name: 'n'.repeat(MAX_LAYER_NAME_LENGTH + 1),
+      }),
+    ).rejects.toThrow('too long')
+
+    // Transform validation rejects NaN/Infinity and out-of-range opacity
+    await expect(
+      asOwner.mutation(api.paintLayers.updatePaintLayer, { layerId: defaultId, x: Number.NaN }),
+    ).rejects.toThrow('finite number')
+    await expect(
+      asOwner.mutation(api.paintLayers.updatePaintLayerTransform, {
+        layerId: defaultId,
+        rotation: Number.POSITIVE_INFINITY,
+      }),
+    ).rejects.toThrow('finite number')
+    await expect(
+      asOwner.mutation(api.paintLayers.updatePaintLayer, { layerId: defaultId, opacity: 1.5 }),
+    ).rejects.toThrow('opacity')
+
+    // Max 50 paint layers per session (1 already exists)
+    for (let i = 1; i < MAX_PAINT_LAYERS_PER_SESSION; i++) {
+      const id = await asOwner.mutation(api.paintLayers.createPaintLayer, {
+        sessionId,
+        name: `Layer ${i + 1}`,
+      })
+      if (i === 1) {
+        expect((await t.run((ctx) => ctx.db.get(id)))?.createdBy).toBe(ownerId)
+      }
+    }
+    await expect(
+      asOwner.mutation(api.paintLayers.createPaintLayer, { sessionId, name: 'Overflow' }),
+    ).rejects.toThrow(`Maximum of ${MAX_PAINT_LAYERS_PER_SESSION}`)
   })
 })
