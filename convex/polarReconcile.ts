@@ -2,6 +2,7 @@ import { v } from 'convex/values'
 import { internal } from './_generated/api'
 import type { Doc } from './_generated/dataModel'
 import { type ActionCtx, internalAction, internalMutation } from './_generated/server'
+import { fetchWithTimeout, sanitizeErrorMessage } from './replicate'
 
 // Purchases still `pending` this long after checkout creation are re-checked
 // against Polar, in case a webhook delivery was lost.
@@ -19,6 +20,11 @@ export interface CheckoutSnapshot {
   status: string
   productId: string | null
   amount: number
+  discountAmount?: number
+  netAmount?: number
+  taxAmount?: number | null
+  totalAmount?: number
+  taxBehavior?: string | null
   currency: string
   externalCustomerId: string | null
 }
@@ -81,6 +87,11 @@ export async function settleCheckout(
     status: checkout.status,
     productId: checkout.productId,
     amount: checkout.amount,
+    discountAmount: checkout.discountAmount,
+    netAmount: checkout.netAmount,
+    taxAmount: checkout.taxAmount ?? undefined,
+    totalAmount: checkout.totalAmount,
+    taxBehavior: checkout.taxBehavior ?? undefined,
     currency: checkout.currency,
     externalCustomerId: checkout.externalCustomerId,
   })
@@ -115,6 +126,7 @@ type FetchCheckoutResult =
   | { kind: 'ok'; checkout: CheckoutSnapshot }
   | { kind: 'not_found' }
   | { kind: 'unauthorized' }
+  | { kind: 'rate_limited' }
   | { kind: 'error' }
 
 function parseCheckout(body: unknown, expectedId: string): CheckoutSnapshot | null {
@@ -126,7 +138,17 @@ function parseCheckout(body: unknown, expectedId: string): CheckoutSnapshot | nu
     record.id !== expectedId ||
     typeof record.status !== 'string' ||
     typeof record.amount !== 'number' ||
+    !Number.isFinite(record.amount) ||
     typeof record.currency !== 'string' ||
+    (record.discount_amount != null &&
+      (typeof record.discount_amount !== 'number' || !Number.isFinite(record.discount_amount))) ||
+    (record.net_amount != null &&
+      (typeof record.net_amount !== 'number' || !Number.isFinite(record.net_amount))) ||
+    (record.tax_amount != null &&
+      (typeof record.tax_amount !== 'number' || !Number.isFinite(record.tax_amount))) ||
+    (record.total_amount != null &&
+      (typeof record.total_amount !== 'number' || !Number.isFinite(record.total_amount))) ||
+    (record.tax_behavior != null && typeof record.tax_behavior !== 'string') ||
     (record.product_id != null && typeof record.product_id !== 'string') ||
     (record.external_customer_id != null && typeof record.external_customer_id !== 'string')
   ) {
@@ -137,6 +159,12 @@ function parseCheckout(body: unknown, expectedId: string): CheckoutSnapshot | nu
     status: record.status,
     productId: (record.product_id as string | null | undefined) ?? null,
     amount: record.amount,
+    discountAmount:
+      typeof record.discount_amount === 'number' ? record.discount_amount : undefined,
+    netAmount: typeof record.net_amount === 'number' ? record.net_amount : undefined,
+    taxAmount: typeof record.tax_amount === 'number' ? record.tax_amount : null,
+    totalAmount: typeof record.total_amount === 'number' ? record.total_amount : undefined,
+    taxBehavior: typeof record.tax_behavior === 'string' ? record.tax_behavior : null,
     currency: record.currency,
     externalCustomerId: (record.external_customer_id as string | null | undefined) ?? null,
   }
@@ -146,19 +174,21 @@ async function fetchCheckout(
   config: PolarApiConfig,
   checkoutId: string
 ): Promise<FetchCheckoutResult> {
-  const controller = new AbortController()
-  const timeout = setTimeout(() => controller.abort(), POLAR_FETCH_TIMEOUT_MS)
   try {
-    const response = await fetch(
+    const response = await fetchWithTimeout(
       `${config.baseUrl}/v1/checkouts/${encodeURIComponent(checkoutId)}`,
       {
         method: 'GET',
         headers: { Authorization: `Bearer ${config.apiKey}`, Accept: 'application/json' },
-        signal: controller.signal,
-      }
+      },
+      POLAR_FETCH_TIMEOUT_MS
     )
     if (response.status === 401 || response.status === 403) {
       return { kind: 'unauthorized' }
+    }
+    if (response.status === 429) {
+      console.warn('[Polar Reconcile] Rate limited by Polar API', { checkoutId })
+      return { kind: 'rate_limited' }
     }
     if (response.status === 404) {
       return { kind: 'not_found' }
@@ -179,11 +209,12 @@ async function fetchCheckout(
       return { kind: 'error' }
     }
     return { kind: 'ok', checkout }
-  } catch {
-    console.warn('[Polar Reconcile] Checkout lookup errored', { checkoutId })
+  } catch (error) {
+    console.warn('[Polar Reconcile] Checkout lookup errored', {
+      checkoutId,
+      message: sanitizeErrorMessage(error),
+    })
     return { kind: 'error' }
-  } finally {
-    clearTimeout(timeout)
   }
 }
 
@@ -196,7 +227,7 @@ function summarize({ checkoutId, status, createdAt, paidSignalAt }: PurchaseSumm
   return { checkoutId, status, createdAt, paidSignalAt }
 }
 
-type ReconcileResult = 'settled' | 'pending' | 'retry' | 'unauthorized'
+type ReconcileResult = 'settled' | 'pending' | 'retry' | 'unauthorized' | 'rate_limited'
 
 async function reconcilePurchase(
   ctx: ActionCtx,
@@ -232,6 +263,10 @@ async function reconcilePurchase(
     if (pastGiveUp) await giveUp('unauthorized')
     return 'unauthorized'
   }
+  if (fetched.kind === 'rate_limited') {
+    if (pastGiveUp) await giveUp('rate_limited')
+    return 'rate_limited'
+  }
   if (fetched.kind === 'not_found') {
     if (pastGiveUp) {
       return await giveUp('not_found')
@@ -247,7 +282,7 @@ async function reconcilePurchase(
   try {
     outcome = await settleCheckout(ctx, fetched.checkout, source)
   } catch (error) {
-    // A persistent write failure (e.g. missing account) also needs review.
+    // A persistent write failure also needs review.
     if (pastGiveUp) return await giveUp('settlement_error')
     throw error
   }
@@ -365,10 +400,10 @@ export const reconcileCheckout = internalAction({
     }
 
     const result = await reconcilePurchase(ctx, config, purchase, args.source, Date.now())
-    // Only transient lookup failures are worth a redelivery. A rejected API
-    // key will not fix itself (the alert is already logged); the cron settles
-    // the purchase once the key is corrected.
-    if (result === 'retry') {
+    // Only transient lookup or rate-limit failures are worth a redelivery. A
+    // rejected API key will not fix itself (the alert is already logged); the
+    // cron settles the purchase once the key is corrected.
+    if (result === 'retry' || result === 'rate_limited') {
       return 'retry'
     }
     return result === 'settled' ? 'settled' : 'skipped'
@@ -396,16 +431,17 @@ export const reconcilePendingPurchases = internalAction({
       checked += 1
       try {
         const result = await reconcilePurchase(ctx, config, purchase, 'reconcile', Date.now())
-        if (result === 'unauthorized') {
-          // A bad key fails for every row; stop instead of hammering the API.
+        if (result === 'unauthorized' || result === 'rate_limited') {
+          // A bad key or rate limit fails for every row; stop instead of hammering the API.
           break
         }
         if (result === 'settled') {
           settled += 1
         }
-      } catch {
+      } catch (error) {
         console.error('[Polar Reconcile] Failed to reconcile purchase', {
           checkoutId: purchase.checkoutId,
+          message: sanitizeErrorMessage(error),
         })
       }
     }

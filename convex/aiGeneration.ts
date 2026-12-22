@@ -11,8 +11,12 @@ import {
   cancelPrediction,
   createPrediction,
   extractOutputUrl,
+  fetchAndValidateReplicateImage,
   isModerationError,
   pollPrediction,
+  sanitizeErrorMessage,
+  sanitizeProviderError,
+  validateImageDataUrl,
 } from "./replicate";
 
 // Verbose logging of prompts and image-data samples is a privacy concern in
@@ -27,7 +31,7 @@ export const generateImage = action({
   args: {
     sessionId: v.id("paintingSessions"),
     prompt: v.string(),
-    imageData: v.string(), // base64 encoded image
+    imageData: v.string(), // base64 data URL (PNG, JPEG, or WebP)
     weight: v.optional(v.number()), // Optional weight parameter (0-1)
     canvasWidth: v.optional(v.number()),
     canvasHeight: v.optional(v.number()),
@@ -38,17 +42,31 @@ export const generateImage = action({
     ctx,
     args,
   ): Promise<{ success: boolean; imageUrl?: string; storageId?: Id<"_storage">; error?: string }> => {
-    debugLog('[AI-GEN] generateImage action called with prompt:', args.prompt);
-    debugLog('[AI-GEN] Weight parameter (UI):', args.weight ?? 0.85);
-    debugLog('[AI-GEN] Image data length:', args.imageData.length);
+    debugLog("[AI-GEN] generateImage action called with prompt length:", args.prompt.length);
+    debugLog("[AI-GEN] Weight parameter (UI):", args.weight ?? 0.85);
+    debugLog("[AI-GEN] Image data length:", args.imageData.length);
 
-    // Check if imageData is empty or too small
-    if (!args.imageData || args.imageData.length < 100) {
-      console.error('[AI-GEN] ERROR: Image data is empty or too small!');
-      return { success: false, error: "Canvas data is empty" };
+    const prompt = args.prompt.trim();
+    if (!prompt) {
+      return { success: false, error: "Please enter a prompt." };
     }
-    if (isPromptTooLong(args.prompt)) {
+    if (isPromptTooLong(args.prompt) || isPromptTooLong(prompt)) {
       return { success: false, error: `Prompt is too long (max ${MAX_PROMPT_LENGTH} characters).` };
+    }
+
+    const rawWeight = args.weight ?? 0.85;
+    if (!Number.isFinite(rawWeight) || rawWeight < 0 || rawWeight > 1) {
+      return { success: false, error: "Weight must be a number between 0 and 1." };
+    }
+    const weight = Math.min(1, Math.max(0, rawWeight));
+
+    if (
+      (args.canvasWidth !== undefined &&
+        (!Number.isFinite(args.canvasWidth) || args.canvasWidth <= 0)) ||
+      (args.canvasHeight !== undefined &&
+        (!Number.isFinite(args.canvasHeight) || args.canvasHeight <= 0))
+    ) {
+      return { success: false, error: "Canvas dimensions must be positive numbers." };
     }
 
     const access = await ctx.runQuery(internal.sessionAuth.verifySessionAccess, {
@@ -61,17 +79,22 @@ export const generateImage = action({
       return { success: false, error: "Session not found" };
     }
     if (access.status === "unauthenticated") {
-      console.error('[AI-GEN] User not authenticated');
       return { success: false, error: "Please sign in to use AI generation." };
     }
     if (access.status !== "ok") {
       return { success: false, error: "Unauthorized" };
     }
 
+    // Validate image payload strictly before reserving tokens or calling Replicate.
+    const validatedImage = validateImageDataUrl(args.imageData);
+    if (!validatedImage.ok) {
+      return { success: false, error: validatedImage.error };
+    }
+
     // Get Replicate API token from environment before reserving tokens
     const replicateToken = process.env.REPLICATE_API_TOKEN;
     if (!replicateToken) {
-      console.error("REPLICATE_API_TOKEN not configured");
+      console.error("[AI-GEN] REPLICATE_API_TOKEN not configured");
       return { success: false, error: "AI generation not configured" };
     }
 
@@ -81,7 +104,7 @@ export const generateImage = action({
       sessionId: args.sessionId,
       guestKey: args.guestKey,
       editKey: args.editKey,
-      operation: { type: "ai-generation", prompt: args.prompt, provider: "replicate" },
+      operation: { type: "ai-generation", prompt, provider: "replicate" },
     });
     if (begin.status !== "ok") {
       return { success: false, error: beginErrorMessage(begin.status) };
@@ -101,35 +124,32 @@ export const generateImage = action({
 
     let predictionId: string | null = null;
     try {
-      // Convert base64 to data URL if needed
-      const imageDataUrl = args.imageData.startsWith('data:')
-        ? args.imageData
-        : `data:image/png;base64,${args.imageData}`;
-
-      // Store the canvas so Replicate can fetch it by URL
+      // Store the validated canvas image so Replicate can fetch it by URL
       let imageUrl: string;
+      let snapshotId: Id<"_storage"> | null = null;
+      let snapshotRecorded = false;
       try {
-        const base64Data = imageDataUrl.split(',')[1] || args.imageData;
-        const binaryString = atob(base64Data);
-        const bytes = new Uint8Array(binaryString.length);
-        for (let i = 0; i < binaryString.length; i++) {
-          bytes[i] = binaryString.charCodeAt(i);
-        }
-        const snapshotId = await ctx.storage.store(new Blob([bytes], { type: 'image/png' }));
+        snapshotId = await ctx.storage.store(
+          new Blob([validatedImage.value.bytes], { type: validatedImage.value.mimeType }),
+        );
         // Track the snapshot on the row before anything else can fail: the
         // row's terminal transition (or the stale sweep) deletes it.
         const recorded = await ctx.runMutation(internal.aiOperations.recordCanvasSnapshot, {
           operationId: generationId,
           storageId: snapshotId,
         });
-        if (!recorded) throw new Error('Operation is no longer pending');
+        snapshotRecorded = true;
+        if (!recorded) throw new Error("Operation is no longer pending");
         const url = await ctx.storage.getUrl(snapshotId);
-        if (!url) throw new Error('Failed to get storage URL');
+        if (!url) throw new Error("Failed to get storage URL");
         imageUrl = url;
-        debugLog('[AI-GEN] Canvas image stored, URL:', imageUrl);
+        debugLog("[AI-GEN] Canvas image stored");
       } catch (error) {
-        console.error('[AI-GEN] Failed to store canvas image:', error);
-        return await fail('Failed to store canvas image.', "refund");
+        if (snapshotId && !snapshotRecorded) {
+          await ctx.storage.delete(snapshotId).catch(() => {});
+        }
+        console.error("[AI-GEN] Failed to store canvas image:", sanitizeErrorMessage(error));
+        return await fail("Failed to store canvas image.", "refund");
       }
 
       // Calculate aspect ratio from canvas dimensions
@@ -145,25 +165,30 @@ export const generateImage = action({
       }
 
       // Get model version from environment or use default
-      const modelVersion = process.env.REPLICATE_MODEL_VERSION || "15589a1a9e6b240d246752fc688267b847db4858910cc390794703384b6a5443";
+      const modelVersion =
+        process.env.REPLICATE_MODEL_VERSION ||
+        "15589a1a9e6b240d246752fc688267b847db4858910cc390794703384b6a5443";
 
       const created = await createPrediction(replicateToken, {
         version: modelVersion, // Flux Kontext Pro version
         input: {
-          prompt: args.prompt,
+          prompt,
           input_image: imageUrl, // Use input_image as per Replicate API
           aspect_ratio: aspectRatio,
           output_format: "png",
           safety_tolerance: 2, // Limited to 2 when using input images
-          weight: (args.weight ?? 0.85) * 2, // Map 0-1 range to 0-2 for Replicate
+          weight: weight * 2, // Map 0-1 range to 0-2 for Replicate
         },
       });
       if (created.kind === "rejected") {
-        console.error("[AI-GEN] Replicate rejected the request:", created.httpStatus, created.message);
+        console.error("[AI-GEN] Replicate rejected the request:", {
+          httpStatus: created.httpStatus,
+          message: created.message,
+        });
         return await fail("Failed to start AI generation.", "refund");
       }
       predictionId = created.id;
-      debugLog('[AI-GEN] Created prediction:', predictionId);
+      debugLog("[AI-GEN] Created prediction:", predictionId);
 
       // From here on the provider has accepted (and bills) the request.
       await ctx.runMutation(internal.aiOperations.markOperationProcessing, {
@@ -174,37 +199,38 @@ export const generateImage = action({
 
       const result = await pollPrediction(replicateToken, predictionId);
       if (result.kind === "timeout" || result.kind === "poll_error") {
-        if (result.kind === "poll_error") console.error('[AI-GEN] Status polling failed:', result.message);
+        if (result.kind === "poll_error") {
+          console.error("[AI-GEN] Status polling failed:", result.message);
+        }
         await cancelPrediction(replicateToken, predictionId);
         return await fail("Generation timed out and was canceled.", "billed");
       }
       if (result.kind === "failed") {
         const message = isModerationError(result.error)
           ? "Content moderation flagged this request. Please try a different prompt."
-          : `Generation failed: ${result.error}.`;
+          : `Generation failed: ${sanitizeProviderError(result.error)}.`;
         return await fail(message, "billed");
       }
 
       const outputImageUrl = extractOutputUrl(result.output);
       if (!outputImageUrl) {
-        console.error('[AI-GEN] Unexpected output format:', JSON.stringify(result.output)?.substring(0, 200));
+        console.error("[AI-GEN] Unexpected output format from Replicate");
         return await fail("Replicate returned an invalid result.", "billed");
       }
 
-      // Download into Convex storage so the result URL doesn't expire (the
-      // provider URL is short-lived). The provider already billed this
-      // request, so a storage failure is failed_billed rather than refunded.
+      // Download & validate into Convex storage so the result URL doesn't
+      // expire and non-image payloads cannot be served. The provider already
+      // billed this request, so a storage failure is failed_billed.
       let finalUrl: string | null = null;
       let storedId: Id<"_storage"> | null = null;
       try {
-        const imageResponse = await fetch(outputImageUrl);
-        if (!imageResponse.ok) {
-          throw new Error(`Failed to download image: ${imageResponse.statusText}`);
-        }
-        storedId = await ctx.storage.store(await imageResponse.blob());
+        const downloaded = await fetchAndValidateReplicateImage(outputImageUrl);
+        storedId = await ctx.storage.store(
+          new Blob([downloaded.bytes], { type: downloaded.mimeType }),
+        );
         finalUrl = await ctx.storage.getUrl(storedId);
       } catch (error) {
-        console.error("Error storing image:", error);
+        console.error("[AI-GEN] Error storing image:", sanitizeErrorMessage(error));
       }
       if (!storedId || !finalUrl) {
         if (storedId) await ctx.storage.delete(storedId).catch(() => {});
@@ -213,27 +239,33 @@ export const generateImage = action({
 
       // Records the output blob and releases the canvas snapshot in one
       // transaction; deletes the output itself if the result isn't written.
-      const completion = await ctx.runMutation(internal.aiOperations.completeOperation, {
-        operationType: "ai-generation",
-        operationId: generationId,
-        resultImageUrl: finalUrl,
-        resultStorageId: storedId,
-        guestKey: args.guestKey,
-        editKey: args.editKey,
-      });
+      let completion: "completed" | "access_lost" | "already_terminal" | "not_found";
+      try {
+        completion = await ctx.runMutation(internal.aiOperations.completeOperation, {
+          operationType: "ai-generation",
+          operationId: generationId,
+          resultImageUrl: finalUrl,
+          resultStorageId: storedId,
+          guestKey: args.guestKey,
+          editKey: args.editKey,
+        });
+      } catch (error) {
+        await ctx.storage.delete(storedId).catch(() => {});
+        throw error;
+      }
       if (completion !== "completed") {
         return {
           success: false,
           error:
             completion === "access_lost"
-              ? "You no longer have access to this painting, so the result was discarded."
-              : "This generation was already finalized.",
+              ? `You no longer have access to this painting, so the result was discarded. ${BILLED_FAILURE_NOTE}`
+              : `This generation was already finalized. ${BILLED_FAILURE_NOTE}`,
         };
       }
 
       return { success: true, imageUrl: finalUrl, storageId: storedId };
     } catch (error) {
-      console.error("AI generation error:", error instanceof Error ? error.message : String(error));
+      console.error("[AI-GEN] AI generation error:", sanitizeErrorMessage(error));
       if (predictionId) await cancelPrediction(replicateToken, predictionId);
       return await fail(
         "An error occurred during generation.",
@@ -255,13 +287,6 @@ export const getSessionGenerations = query({
     if (!(await canReadSession(ctx, session, args.guestKey, args.editKey))) {
       return [];
     }
-    // Take a larger window then filter, so a run of failed/moderated rows
-    // doesn't shrink the strip; then keep the 10 most recent usable results.
-    // A result is usable while its blob lives: the unplaced output itself, or
-    // (once placed) the blob of the layer it became. Outputs whose layer was
-    // deleted, or that expired unplaced, were freed and drop out. The URL is
-    // always derived from the blob (this also covers legacy rows that have
-    // generatedImageId but no resultImageUrl).
     // Query only completed generations via composite index so failed/moderated
     // rows don't waste read quota or crowd out usable results.
     const RESULT_LIMIT = 10;
@@ -304,7 +329,7 @@ export const getSessionGenerations = query({
     for await (const g of ctx.db
       .query("aiGenerations")
       .withIndex("by_session_status", (q) =>
-        q.eq("sessionId", args.sessionId).eq("status", "completed")
+        q.eq("sessionId", args.sessionId).eq("status", "completed"),
       )
       .order("desc")) {
       chunk.push(g);

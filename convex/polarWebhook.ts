@@ -1,4 +1,4 @@
-import { httpAction, internalMutation } from './_generated/server'
+import { httpAction, internalMutation, internalQuery } from './_generated/server'
 import { v } from 'convex/values'
 import { internal } from './_generated/api'
 import { validateEvent, WebhookVerificationError } from '@polar-sh/sdk/webhooks'
@@ -8,11 +8,17 @@ import {
   isTokenPackageKey,
   tokenPackageKeyValidator,
 } from './polarPackages'
-import { assertPositiveTokenAmount, assertValidTokenBalance } from './tokenPolicy'
-import { settleCheckout } from './polarReconcile'
+import { assertPositiveTokenAmount, isValidTokenBalance } from './tokenPolicy'
+import { polarAlert, settleCheckout } from './polarReconcile'
+import { sanitizeErrorMessage } from './replicate'
+
+export const MAX_WEBHOOK_BODY_BYTES = 256 * 1024 // 256 KB
+export const CHECKOUT_RATE_WINDOW_MS = 60 * 60 * 1000 // 1 hour
+export const MAX_CHECKOUTS_PER_WINDOW = 10
 
 const unauthorizedResponse = () => new Response('Unauthorized', { status: 401 })
 const malformedResponse = () => new Response('Bad Request', { status: 400 })
+const payloadTooLargeResponse = () => new Response('Payload Too Large', { status: 413 })
 
 function verificationHeaders(headers: Headers): Record<string, string> {
   return {
@@ -24,13 +30,51 @@ function verificationHeaders(headers: Headers): Record<string, string> {
 
 const ok = () => new Response('OK', { status: 200 })
 
+async function readTextBodyWithCap(request: Request, maxBytes: number): Promise<string | null> {
+  const declaredLength = request.headers.get('content-length')
+  if (declaredLength !== null) {
+    const declared = Number(declaredLength)
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      return null
+    }
+  }
+  if (!request.body) {
+    return ''
+  }
+  const reader = request.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {})
+        return null
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  const bytes = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return new TextDecoder().decode(bytes)
+}
+
 // Polar webhook handler.
 //
-// Response policy: signature/verification failures are 4xx, events that fail
-// Polar's schema are 400, and transient processing errors are 5xx so Polar
-// retries. A validly signed event is never answered with a 4xx for business
-// reasons (unknown checkout, mismatched product, ...): those return 200 and log
-// a `[POLAR-ALERT]` line, because retrying an unchanged event cannot help.
+// Response policy: oversized bodies are 413, signature/verification failures are
+// 401, events that fail Polar's schema are 400, and transient processing errors
+// are 5xx so Polar retries. A validly signed event is never answered with a 4xx
+// for business reasons (unknown checkout, mismatched product, ...): those return
+// 200 and log a `[POLAR-ALERT]` line, because retrying an unchanged event cannot
+// help.
 export const handlePolarWebhook = httpAction(async (ctx, request) => {
   const webhookSecret = process.env.POLAR_WEBHOOK_SECRET
   if (!webhookSecret?.trim()) {
@@ -38,9 +82,14 @@ export const handlePolarWebhook = httpAction(async (ctx, request) => {
     return unauthorizedResponse()
   }
 
+  const rawBody = await readTextBodyWithCap(request, MAX_WEBHOOK_BODY_BYTES)
+  if (rawBody === null) {
+    console.warn('[Polar Webhook] Rejected oversized webhook body')
+    return payloadTooLargeResponse()
+  }
+
   let event: ReturnType<typeof validateEvent>
   try {
-    const rawBody = await request.text()
     event = validateEvent(rawBody, verificationHeaders(request.headers), webhookSecret)
   } catch (error) {
     if (error instanceof WebhookVerificationError) {
@@ -68,6 +117,11 @@ export const handlePolarWebhook = httpAction(async (ctx, request) => {
           status,
           productId: checkoutData.productId ?? null,
           amount: checkoutData.amount,
+          discountAmount: checkoutData.discountAmount ?? undefined,
+          netAmount: checkoutData.netAmount ?? undefined,
+          taxAmount: checkoutData.taxAmount ?? null,
+          totalAmount: checkoutData.totalAmount ?? undefined,
+          taxBehavior: checkoutData.taxBehavior ?? null,
           currency: checkoutData.currency,
           externalCustomerId: checkoutData.externalCustomerId ?? null,
         },
@@ -96,11 +150,52 @@ export const handlePolarWebhook = httpAction(async (ctx, request) => {
       return ok()
     }
 
+    if (event.type === 'order.refunded') {
+      const order = event.data
+      const refundedAmount = order.refundedAmount ?? 0
+      if (!order.checkoutId) {
+        polarAlert('Refunded order has no checkoutId', {
+          orderId: order.id,
+          refundedAmount,
+        })
+        return ok()
+      }
+
+      await ctx.runMutation(internal.polarWebhook.recordOrderRefund, {
+        checkoutId: order.checkoutId,
+        orderId: order.id,
+        refundedAmount,
+        orderNetAmount: typeof order.netAmount === 'number' ? order.netAmount : undefined,
+        orderStatus: typeof order.status === 'string' ? order.status : undefined,
+      })
+      return ok()
+    }
+
     return ok()
-  } catch {
-    console.error('[Polar Webhook] Webhook processing failed')
+  } catch (error) {
+    console.error('[Polar Webhook] Webhook processing failed', {
+      eventType: event.type,
+      message: sanitizeErrorMessage(error),
+    })
     return new Response('Internal Server Error', { status: 500 })
   }
+})
+
+// Rate-limit checkout creation per user via the `by_user` index.
+export const checkCheckoutRateLimit = internalQuery({
+  args: {
+    userId: v.id('users'),
+  },
+  handler: async (ctx, args) => {
+    const windowStart = Date.now() - CHECKOUT_RATE_WINDOW_MS
+    const recent = await ctx.db
+      .query('polarPurchases')
+      .withIndex('by_user', (q) => q.eq('userId', args.userId))
+      .order('desc')
+      .take(MAX_CHECKOUTS_PER_WINDOW)
+    const countInWindow = recent.filter((purchase) => purchase.createdAt >= windowStart).length
+    return { allowed: countInWindow < MAX_CHECKOUTS_PER_WINDOW }
+  },
 })
 
 // Internal mutation to create a pending purchase
@@ -183,6 +278,11 @@ export const validateAndCompletePurchase = internalMutation({
     status: v.string(),
     productId: v.string(),
     amount: v.number(),
+    discountAmount: v.optional(v.number()),
+    netAmount: v.optional(v.number()),
+    taxAmount: v.optional(v.number()),
+    totalAmount: v.optional(v.number()),
+    taxBehavior: v.optional(v.string()),
     currency: v.string(),
     externalCustomerId: v.union(v.string(), v.null()),
   },
@@ -220,6 +320,25 @@ export const validateAndCompletePurchase = internalMutation({
 
     if (args.amount !== purchase.amount) {
       return { outcome: 'rejected' as const, reason: 'amount' as const }
+    }
+
+    if (args.discountAmount !== undefined && args.discountAmount !== 0) {
+      return { outcome: 'rejected' as const, reason: 'discount' as const }
+    }
+
+    if (args.netAmount !== undefined) {
+      const isTaxInclusive =
+        args.taxBehavior === 'inclusive' &&
+        args.taxAmount !== undefined &&
+        Number.isFinite(args.taxAmount) &&
+        args.taxAmount >= 0
+      const netValid = isTaxInclusive
+        ? args.netAmount + args.taxAmount! === purchase.amount &&
+          (args.totalAmount === undefined || args.totalAmount === purchase.amount)
+        : args.netAmount === purchase.amount
+      if (!netValid) {
+        return { outcome: 'rejected' as const, reason: 'net_amount' as const }
+      }
     }
 
     if (args.currency.toLowerCase() !== purchase.currency.toLowerCase()) {
@@ -273,11 +392,14 @@ export const validateAndCompletePurchase = internalMutation({
     const tokens = assertPositiveTokenAmount(purchase.tokens, 'Purchase tokens')
     const user = await ctx.db.get(purchase.userId)
     if (!user) {
-      throw new Error('Purchase user not found')
+      return { outcome: 'rejected' as const, reason: 'user_missing' as const }
     }
 
-    const currentTokens = assertValidTokenBalance(user.tokens ?? 0)
-    const newBalance = assertValidTokenBalance(currentTokens + tokens)
+    const currentTokens = user.tokens ?? 0
+    if (!isValidTokenBalance(currentTokens) || !isValidTokenBalance(currentTokens + tokens)) {
+      return { outcome: 'rejected' as const, reason: 'invalid_balance' as const }
+    }
+    const newBalance = currentTokens + tokens
 
     await ctx.db.patch(purchase.userId, {
       tokens: newBalance,
@@ -299,5 +421,152 @@ export const validateAndCompletePurchase = internalMutation({
     await ctx.db.patch(purchase._id, completion)
 
     return { outcome: 'credited' as const, newBalance }
+  },
+})
+
+// Idempotently record a Polar order refund clawback. Emits `[POLAR-ALERT]` for
+// operator visibility and safely clamps deductions at the user's current
+// balance so balances never go negative and webhooks never crash when tokens
+// have already been spent.
+export const recordOrderRefund = internalMutation({
+  args: {
+    checkoutId: v.string(),
+    orderId: v.string(),
+    refundedAmount: v.number(),
+    orderNetAmount: v.optional(v.number()),
+    orderStatus: v.optional(v.string()),
+  },
+  handler: async (ctx, args) => {
+    const purchase = await ctx.db
+      .query('polarPurchases')
+      .withIndex('by_checkout', (q) => q.eq('checkoutId', args.checkoutId))
+      .first()
+
+    if (!purchase) {
+      polarAlert('Order refund references an unknown checkout', {
+        checkoutId: args.checkoutId,
+        orderId: args.orderId,
+      })
+      return { outcome: 'ignored' as const, reason: 'checkout' as const }
+    }
+
+    if (purchase.status !== 'completed') {
+      polarAlert('Order refund received for non-completed purchase', {
+        checkoutId: args.checkoutId,
+        orderId: args.orderId,
+        status: purchase.status,
+      })
+      return { outcome: 'ignored' as const, reason: 'not_completed' as const }
+    }
+
+    if (!Number.isFinite(args.refundedAmount) || args.refundedAmount <= 0) {
+      polarAlert('Order refund has non-positive refunded amount', {
+        checkoutId: args.checkoutId,
+        orderId: args.orderId,
+        refundedAmount: Number.isFinite(args.refundedAmount) ? args.refundedAmount : null,
+      })
+      return { outcome: 'ignored' as const, reason: 'amount' as const }
+    }
+
+    const user = await ctx.db.get(purchase.userId)
+    if (!user) {
+      polarAlert('Order refund user not found', {
+        checkoutId: args.checkoutId,
+        orderId: args.orderId,
+      })
+      return { outcome: 'ignored' as const, reason: 'user_missing' as const }
+    }
+
+    // Polar's `order.refundedAmount` is cumulative net (before taxes), so use
+    // `orderNetAmount` as the denominator when available (e.g. tax-inclusive
+    // EU/UK orders), and treat `orderStatus === 'refunded'` as a full refund.
+    const denominator =
+      args.orderNetAmount !== undefined && Number.isFinite(args.orderNetAmount) && args.orderNetAmount > 0
+        ? args.orderNetAmount
+        : purchase.amount
+    const ratio =
+      args.orderStatus === 'refunded'
+        ? 1
+        : denominator > 0
+          ? Math.min(1, args.refundedAmount / denominator)
+          : 1
+    const cumulativeTargetTokens = Math.min(
+      purchase.tokens,
+      Math.max(1, Math.round(purchase.tokens * ratio))
+    )
+
+    const previousTargetTokens = purchase.refundedTargetTokens ?? 0
+    const deltaTargetTokens = cumulativeTargetTokens - previousTargetTokens
+    const operationKey = `polar-refund:${args.checkoutId}:${cumulativeTargetTokens}`
+
+    if (deltaTargetTokens <= 0) {
+      return { outcome: 'duplicate' as const }
+    }
+
+    const existingRefund = await ctx.db
+      .query('tokenTransactions')
+      .withIndex('by_user_operation', (q) =>
+        q.eq('userId', purchase.userId).eq('operationKey', operationKey)
+      )
+      .first()
+    if (existingRefund) {
+      return { outcome: 'duplicate' as const }
+    }
+
+    const currentTokens = user.tokens ?? 0
+    if (!isValidTokenBalance(currentTokens)) {
+      polarAlert('Order refund skipped deduction due to invalid stored balance', {
+        checkoutId: args.checkoutId,
+        orderId: args.orderId,
+        targetTokens: deltaTargetTokens,
+      })
+      return { outcome: 'ignored' as const, reason: 'invalid_balance' as const }
+    }
+
+    const deducted = Math.min(currentTokens, deltaTargetTokens)
+    const shortfall = deltaTargetTokens - deducted
+    const newBalance = currentTokens - deducted
+    const now = Date.now()
+
+    if (deducted > 0) {
+      await ctx.db.patch(purchase.userId, {
+        tokens: newBalance,
+        updatedAt: now,
+      })
+    }
+
+    await ctx.db.patch(purchase._id, {
+      refundedAmount: Math.max(purchase.refundedAmount ?? 0, args.refundedAmount),
+      refundedTargetTokens: cumulativeTargetTokens,
+    })
+
+    await ctx.db.insert('tokenTransactions', {
+      userId: purchase.userId,
+      operationKey,
+      type: 'refund',
+      amount: -deducted,
+      balance: newBalance,
+      description:
+        shortfall > 0
+          ? `Purchase refund clawback (${deducted}/${deltaTargetTokens} tokens recovered; ${shortfall} already spent)`
+          : `Purchase refund clawback (${deducted} tokens)`,
+      metadata: {
+        polarCheckoutId: args.checkoutId,
+        polarProductId: purchase.productId,
+      },
+      createdAt: now,
+    })
+
+    polarAlert('Polar order refunded; token clawback recorded', {
+      checkoutId: args.checkoutId,
+      orderId: args.orderId,
+      refundedAmount: args.refundedAmount,
+      targetTokens: deltaTargetTokens,
+      cumulativeTargetTokens,
+      deductedTokens: deducted,
+      shortfallTokens: shortfall,
+    })
+
+    return { outcome: 'clawed_back' as const, deducted, shortfall, newBalance }
   },
 })

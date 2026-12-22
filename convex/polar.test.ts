@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import type { Id } from './_generated/dataModel'
 import { getPublicTokenPackages, getTokenPackage } from './polarPackages'
+import { MAX_CHECKOUTS_PER_WINDOW, MAX_WEBHOOK_BODY_BYTES } from './polarWebhook'
 import schema from './schema'
 import { modules } from './test.setup'
 
@@ -37,6 +38,8 @@ function completedCheckout(
     status: string
     productId: string
     amount: number
+    discountAmount: number
+    netAmount: number
     currency: string
     externalCustomerId: string | null
   }> = {}
@@ -61,6 +64,11 @@ function checkoutUpdatedEvent(
     status: string
     productId: string | null
     amount: number
+    discountAmount: number
+    netAmount: number
+    taxAmount: number
+    taxBehavior: 'inclusive' | 'exclusive'
+    totalAmount: number
     currency: string
     externalCustomerId: string | null
   }> = {},
@@ -76,6 +84,11 @@ function checkoutUpdatedEvent(
     externalCustomerId: String(userId) as string | null,
     ...overrides,
   }
+  const discountAmount = overrides.discountAmount ?? 0
+  const netAmount = overrides.netAmount ?? checkout.amount
+  const taxAmount = overrides.taxAmount ?? 0
+  const taxBehavior = overrides.taxBehavior ?? 'inclusive'
+  const totalAmount = overrides.totalAmount ?? netAmount + taxAmount
 
   return {
     type,
@@ -94,11 +107,11 @@ function checkoutUpdatedEvent(
       return_url: 'https://wepaint.test?purchase=cancelled',
       embed_origin: null,
       amount: checkout.amount,
-      discount_amount: 0,
-      net_amount: checkout.amount,
-      tax_amount: 0,
-      tax_behavior: 'inclusive',
-      total_amount: checkout.amount,
+      discount_amount: discountAmount,
+      net_amount: netAmount,
+      tax_amount: taxAmount,
+      tax_behavior: taxBehavior,
+      total_amount: totalAmount,
       currency: checkout.currency,
       allow_trial: false,
       active_trial_interval: null,
@@ -418,7 +431,7 @@ describe('server-authoritative Polar token packages', () => {
     expect(user?.tokens).toBe(3)
   })
 
-  test('rejects a purchase that would overflow the token balance', async () => {
+  test('rejects a purchase that would overflow the token balance with a structured rejection', async () => {
     const t = createTestBackend()
     const userId = await seedUser(
       t,
@@ -434,7 +447,7 @@ describe('server-authoritative Polar token packages', () => {
 
     await expect(
       t.mutation(internal.polarWebhook.validateAndCompletePurchase, completedCheckout(userId))
-    ).rejects.toThrow('Token balance must be a non-negative safe integer')
+    ).resolves.toEqual({ outcome: 'rejected', reason: 'invalid_balance' })
 
     const state = await t.run(async (ctx) => ({
       user: await ctx.db.get(userId),
@@ -638,7 +651,7 @@ describe('Polar webhook security and delivery handling', () => {
     expect(state.transactions).toHaveLength(1)
   })
 
-  test('leaves a purchase pending after transient processing failure and succeeds on retry', async () => {
+  test('alerts without 500 on invalid balance and succeeds once the account balance is repaired', async () => {
     const t = createTestBackend()
     const userId = await seedUser(
       t,
@@ -651,10 +664,12 @@ describe('Polar webhook security and delivery handling', () => {
       checkoutId: 'checkout-50',
       packageKey: '50_tokens',
     })
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
     const event = checkoutUpdatedEvent(userId)
 
-    const failed = await deliverWebhook(t, event)
-    expect(failed.status).toBe(500)
+    const rejected = await deliverWebhook(t, event)
+    expect(rejected.status).toBe(200)
+    expect(alertLines(error)).toHaveLength(1)
     const afterFailure = await t.run(async (ctx) => ({
       user: await ctx.db.get(userId),
       purchase: await ctx.db
@@ -805,6 +820,42 @@ function orderPaidEvent(
   }
 }
 
+function orderRefundedEvent(
+  userId: Id<'users'>,
+  overrides: Partial<{
+    id: string
+    checkoutId: string | null
+    refundedAmount: number
+    netAmount: number
+    taxAmount: number
+    status: string
+  }> = {}
+) {
+  const base = orderPaidEvent(userId, {
+    checkoutId: 'checkoutId' in overrides ? overrides.checkoutId : 'checkout-50',
+    paid: true,
+    billingReason: 'purchase',
+  })
+  const netAmount = overrides.netAmount ?? 499
+  const taxAmount = overrides.taxAmount ?? 0
+  const refundedAmount = overrides.refundedAmount ?? netAmount
+  const status = overrides.status ?? (refundedAmount >= netAmount ? 'refunded' : 'partially_refunded')
+  return {
+    ...base,
+    type: 'order.refunded' as const,
+    data: {
+      ...base.data,
+      id: overrides.id ?? 'order-50',
+      net_amount: netAmount,
+      tax_amount: taxAmount,
+      total_amount: netAmount + taxAmount,
+      status,
+      refunded_amount: refundedAmount,
+      refundable_amount: Math.max(0, netAmount - refundedAmount),
+    },
+  }
+}
+
 // Shape of `GET /v1/checkouts/{id}` (snake_case REST, not the SDK model).
 function polarCheckoutResponse(
   userId: Id<'users'>,
@@ -813,6 +864,11 @@ function polarCheckoutResponse(
     status: string
     product_id: string | null
     amount: number
+    discount_amount: number
+    net_amount: number
+    tax_amount: number
+    tax_behavior: 'inclusive' | 'exclusive'
+    total_amount: number
     currency: string
     external_customer_id: string | null
   }> = {}
@@ -1434,7 +1490,7 @@ describe('payment recovery after a missed settlement', () => {
     expect((await readPurchaseState(t, userId)).user?.tokens).toBe(53)
   })
 
-  test('stops retrying and alerts if the grant transaction keeps failing', async () => {
+  test('immediately clears a poison-pill purchase with an invalid account balance and alerts once', async () => {
     const t = createTestBackend()
     const userId = await seedUser(
       t,
@@ -1448,11 +1504,10 @@ describe('payment recovery after a missed settlement', () => {
       'fetch',
       vi.fn(async () => jsonResponse(polarCheckoutResponse(userId)))
     )
-    expect((await deliverWebhook(t, orderPaidEvent(userId))).status).toBe(500)
-    vi.setSystemTime(Date.now() + 25 * 60 * MINUTE)
-    await t.action(internal.polarReconcile.reconcilePendingPurchases, {})
+    expect((await deliverWebhook(t, orderPaidEvent(userId))).status).toBe(200)
     const state = await readPurchaseState(t, userId)
-    expect(state.purchase?.failureReason).toBe('reconcile_timeout')
+    expect(state.purchase?.status).toBe('failed')
+    expect(state.purchase?.failureReason).toBe('validation_rejected')
     expect(state.transactions).toHaveLength(0)
     expect(alertLines(error)).toHaveLength(1)
   })
@@ -1504,5 +1559,377 @@ describe('payment recovery after a missed settlement', () => {
     const state = await readPurchaseState(t, userId)
     expect(state.purchase?.status).toBe('completed')
     expect(state.transactions).toHaveLength(1)
+  })
+})
+
+describe('Polar billing hardening (refunds, discounts, size limits, rate limits, 429 & user_missing)', () => {
+  test('handles order.refunded idempotently, emits POLAR-ALERT, and clamps clawback when balance < refunded tokens', async () => {
+    const t = createTestBackend()
+    const userId = await seedUser(t, identity.subject, 'polar-test@example.com', 3)
+    await t.mutation(internal.polarWebhook.createPendingPurchase, {
+      userId,
+      checkoutId: 'checkout-50',
+      packageKey: '50_tokens',
+    })
+    expect((await deliverWebhook(t, checkoutUpdatedEvent(userId))).status).toBe(200)
+    expect((await readPurchaseState(t, userId)).user?.tokens).toBe(53)
+
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const refundRes = await deliverWebhook(t, orderRefundedEvent(userId), {
+      webhookId: 'refund-delivery-1',
+    })
+    const duplicateRes = await deliverWebhook(t, orderRefundedEvent(userId), {
+      webhookId: 'refund-delivery-2',
+    })
+    expect([refundRes.status, duplicateRes.status]).toEqual([200, 200])
+    expect(alertLines(error)).toHaveLength(1)
+
+    const afterFull = await readPurchaseState(t, userId)
+    expect(afterFull.user?.tokens).toBe(3)
+    expect(afterFull.transactions).toHaveLength(2)
+    expect(afterFull.transactions[1]).toMatchObject({
+      type: 'refund',
+      operationKey: 'polar-refund:checkout-50:50',
+      amount: -50,
+      balance: 3,
+    })
+
+    // Second purchase where user spent most tokens before refund: clamps cleanly at 0
+    await t.mutation(internal.polarWebhook.createPendingPurchase, {
+      userId,
+      checkoutId: 'checkout-spent',
+      packageKey: '50_tokens',
+    })
+    expect(
+      (
+        await deliverWebhook(t, checkoutUpdatedEvent(userId, { checkoutId: 'checkout-spent' }), {
+          webhookId: 'spent-complete',
+        })
+      ).status
+    ).toBe(200)
+    await t.run(async (ctx) => {
+      await ctx.db.patch(userId, { tokens: 10 })
+    })
+    const spentRefund = await deliverWebhook(
+      t,
+      orderRefundedEvent(userId, { id: 'order-spent', checkoutId: 'checkout-spent' }),
+      { webhookId: 'spent-refund' }
+    )
+    expect(spentRefund.status).toBe(200)
+    expect(alertLines(error)).toHaveLength(2)
+    const afterSpent = await readPurchaseState(t, userId, 'checkout-spent')
+    expect(afterSpent.user?.tokens).toBe(0)
+    const clawbackTx = afterSpent.transactions.find(
+      (tx) => tx.operationKey === 'polar-refund:checkout-spent:50'
+    )
+    expect(clawbackTx).toMatchObject({ type: 'refund', amount: -10, balance: 0 })
+    expect(clawbackTx?.description).toContain('40 already spent')
+  })
+
+  test('supports tax-inclusive EU/UK checkouts and escalating partial-to-full refunds', async () => {
+    const t = createTestBackend()
+    const userId = await seedUser(t, identity.subject, 'polar-eu@example.com', 3)
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+
+    // 1. createCheckout accepts tax-inclusive pricing (net_amount + tax_amount === expected amount)
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        jsonResponse({
+          id: 'checkout-eu-create',
+          url: 'https://sandbox.polar.sh/checkout/checkout-eu-create',
+          amount: 499,
+          discount_amount: 0,
+          net_amount: 416,
+          tax_amount: 83,
+          tax_behavior: 'inclusive',
+          total_amount: 499,
+          currency: 'usd',
+          product_id: 'polar-product-50',
+          external_customer_id: String(userId),
+        })
+      )
+    )
+    const created = await t
+      .withIdentity(identity)
+      .action(api.polar.createCheckout, { packageKey: '50_tokens' })
+    expect(created.checkoutId).toBe('checkout-eu-create')
+
+    // 2. checkout.updated webhook completes tax-inclusive checkout cleanly
+    const euWebhook = await deliverWebhook(
+      t,
+      checkoutUpdatedEvent(userId, {
+        checkoutId: 'checkout-eu-create',
+        amount: 499,
+        discountAmount: 0,
+        netAmount: 416,
+        taxAmount: 83,
+        taxBehavior: 'inclusive',
+        totalAmount: 499,
+      }),
+      { webhookId: 'eu-complete-1' }
+    )
+    expect(euWebhook.status).toBe(200)
+    expect((await readPurchaseState(t, userId, 'checkout-eu-create')).user?.tokens).toBe(53)
+
+    // 3. Escalating partial refund (50% of net_amount) followed by full refund claws back both halves
+    const partialRefund = await deliverWebhook(
+      t,
+      orderRefundedEvent(userId, {
+        id: 'order-eu',
+        checkoutId: 'checkout-eu-create',
+        netAmount: 416,
+        taxAmount: 83,
+        refundedAmount: 208,
+        status: 'partially_refunded',
+      }),
+      { webhookId: 'eu-refund-partial' }
+    )
+    expect(partialRefund.status).toBe(200)
+    expect((await readPurchaseState(t, userId, 'checkout-eu-create')).user?.tokens).toBe(28)
+
+    const fullRefund = await deliverWebhook(
+      t,
+      orderRefundedEvent(userId, {
+        id: 'order-eu',
+        checkoutId: 'checkout-eu-create',
+        netAmount: 416,
+        taxAmount: 83,
+        refundedAmount: 416,
+        status: 'refunded',
+      }),
+      { webhookId: 'eu-refund-full' }
+    )
+    expect(fullRefund.status).toBe(200)
+    const afterFullEu = await readPurchaseState(t, userId, 'checkout-eu-create')
+    expect(afterFullEu.user?.tokens).toBe(3)
+    expect(afterFullEu.purchase?.refundedTargetTokens).toBe(50)
+    expect(afterFullEu.transactions.filter((tx) => tx.type === 'refund')).toHaveLength(2)
+    expect(alertLines(error)).toHaveLength(2)
+
+    // 4. Reconciliation also accepts tax-inclusive checkouts
+    await seedPendingPurchase(t, userId, 'checkout-eu-reconcile', 45 * MINUTE)
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        jsonResponse(
+          polarCheckoutResponse(userId, {
+            id: 'checkout-eu-reconcile',
+            amount: 499,
+            discount_amount: 0,
+            net_amount: 416,
+            tax_amount: 83,
+            tax_behavior: 'inclusive',
+            total_amount: 499,
+          })
+        )
+      )
+    )
+    await t.action(internal.polarReconcile.reconcilePendingPurchases, {})
+    const reconciled = await readPurchaseState(t, userId, 'checkout-eu-reconcile')
+    expect(reconciled.purchase?.status).toBe('completed')
+    expect(reconciled.user?.tokens).toBe(53)
+  })
+
+  test('rejects discounted or mismatched netAmount checkouts across createCheckout, webhooks, and reconciliation', async () => {
+    const t = createTestBackend()
+    const userId = await seedUser(t, identity.subject, 'polar-test@example.com')
+
+    // createCheckout rejects non-zero discount_amount or mismatched net_amount
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        jsonResponse({
+          id: 'checkout-discounted',
+          url: 'https://sandbox.polar.sh/checkout/checkout-discounted',
+          amount: 499,
+          discount_amount: 100,
+          net_amount: 399,
+          currency: 'usd',
+          product_id: 'polar-product-50',
+          external_customer_id: String(userId),
+        })
+      )
+    )
+    await expect(
+      t.withIdentity(identity).action(api.polar.createCheckout, { packageKey: '50_tokens' })
+    ).rejects.toThrow('Failed to create checkout session')
+
+    await t.mutation(internal.polarWebhook.createPendingPurchase, {
+      userId,
+      checkoutId: 'checkout-50',
+      packageKey: '50_tokens',
+    })
+
+    await expect(
+      t.mutation(
+        internal.polarWebhook.validateAndCompletePurchase,
+        completedCheckout(userId, { discountAmount: 50 })
+      )
+    ).resolves.toEqual({ outcome: 'rejected', reason: 'discount' })
+
+    await expect(
+      t.mutation(
+        internal.polarWebhook.validateAndCompletePurchase,
+        completedCheckout(userId, { netAmount: 399 })
+      )
+    ).resolves.toEqual({ outcome: 'rejected', reason: 'net_amount' })
+
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const webhookRes = await deliverWebhook(
+      t,
+      checkoutUpdatedEvent(userId, { discountAmount: 100, netAmount: 399 })
+    )
+    expect(webhookRes.status).toBe(200)
+    expect(alertLines(error)).toHaveLength(1)
+    expect((await readPurchaseState(t, userId)).user?.tokens).toBe(3)
+
+    // Reconciliation rejects non-zero discount_amount and marks validation_rejected
+    await seedPendingPurchase(t, userId, 'checkout-reconcile-discount', 45 * MINUTE)
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        jsonResponse(
+          polarCheckoutResponse(userId, {
+            id: 'checkout-reconcile-discount',
+            discount_amount: 0,
+            net_amount: 400,
+          })
+        )
+      )
+    )
+    await t.action(internal.polarReconcile.reconcilePendingPurchases, {})
+    const reconciled = await readPurchaseState(t, userId, 'checkout-reconcile-discount')
+    expect(reconciled.purchase?.status).toBe('failed')
+    expect(reconciled.purchase?.failureReason).toBe('validation_rejected')
+  })
+
+  test('enforces the 256 KB webhook body size limit before reading or verifying the payload', async () => {
+    const t = createTestBackend()
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+    // 1. Declared Content-Length over 256 KB
+    const declared = await t.fetch('/webhooks/polar', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'content-length': String(MAX_WEBHOOK_BODY_BYTES + 1),
+      },
+      body: '{}',
+    })
+    expect(declared.status).toBe(413)
+
+    // 2. Actual oversized body over 256 KB
+    const oversized = 'x'.repeat(MAX_WEBHOOK_BODY_BYTES + 10)
+    const actual = await t.fetch('/webhooks/polar', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: oversized,
+    })
+    expect(actual.status).toBe(413)
+  })
+
+  test('normalizes trailing slashes on POLAR_API_BASE_URL, enforces per-user checkout rate limit, and throws ConvexError', async () => {
+    const t = createTestBackend()
+    const userId = await seedUser(t, identity.subject, 'polar-test@example.com')
+
+    // Unauthenticated createCheckout throws a ConvexError with user-facing data
+    let unauthErr: unknown
+    try {
+      await t.action(api.polar.createCheckout, { packageKey: '50_tokens' })
+    } catch (err) {
+      unauthErr = err
+    }
+    expect(unauthErr).toMatchObject({ data: 'Not authenticated' })
+
+    vi.stubEnv('POLAR_API_BASE_URL', 'https://sandbox-api.polar.sh///')
+    let calledUrl = ''
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      calledUrl = String(input instanceof Request ? input.url : input)
+      return jsonResponse({
+        id: 'checkout-slash-test',
+        url: 'https://sandbox.polar.sh/checkout/checkout-slash-test',
+        amount: 499,
+        discount_amount: 0,
+        net_amount: 499,
+        currency: 'usd',
+        product_id: 'polar-product-50',
+        external_customer_id: String(userId),
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const created = await t
+      .withIdentity(identity)
+      .action(api.polar.createCheckout, { packageKey: '50_tokens' })
+    expect(created.checkoutId).toBe('checkout-slash-test')
+    expect(calledUrl).toBe('https://sandbox-api.polar.sh/v1/checkouts')
+
+    // Fill remaining slots up to MAX_CHECKOUTS_PER_WINDOW in the last hour
+    for (let i = 1; i < MAX_CHECKOUTS_PER_WINDOW; i++) {
+      await t.mutation(internal.polarWebhook.createPendingPurchase, {
+        userId,
+        checkoutId: `recent-checkout-${i}`,
+        packageKey: '50_tokens',
+      })
+    }
+
+    fetchMock.mockClear()
+    await expect(
+      t.withIdentity(identity).action(api.polar.createCheckout, { packageKey: '50_tokens' })
+    ).rejects.toThrow('Too many checkout attempts')
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  test('reconcilePendingPurchases breaks immediately on HTTP 429 and order.paid asks Polar to retry', async () => {
+    const t = createTestBackend()
+    const userId = await seedUser(t, identity.subject, 'polar-test@example.com')
+    await seedPendingPurchase(t, userId, 'checkout-a', 50 * MINUTE)
+    await seedPendingPurchase(t, userId, 'checkout-b', 40 * MINUTE)
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+    const fetchMock = vi.fn(async () => new Response('rate limited', { status: 429 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const sweep = await t.action(internal.polarReconcile.reconcilePendingPurchases, {})
+    expect(sweep).toEqual({ skipped: false, checked: 1, settled: 0 })
+    expect(fetchMock).toHaveBeenCalledOnce()
+
+    const paid = await deliverWebhook(t, orderPaidEvent(userId, { checkoutId: 'checkout-a' }))
+    expect(paid.status).toBe(503)
+  })
+
+  test('validateAndCompletePurchase returns structured user_missing so reconciliation removes orphaned purchases', async () => {
+    const t = createTestBackend()
+    const userId = await seedUser(t, identity.subject, 'polar-test@example.com')
+    await seedPendingPurchase(t, userId, 'checkout-missing-user', 45 * MINUTE)
+    await t.run(async (ctx) => {
+      await ctx.db.delete(userId)
+    })
+
+    await expect(
+      t.mutation(
+        internal.polarWebhook.validateAndCompletePurchase,
+        completedCheckout(userId, { checkoutId: 'checkout-missing-user' })
+      )
+    ).resolves.toEqual({ outcome: 'rejected', reason: 'user_missing' })
+
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        jsonResponse(polarCheckoutResponse(userId, { id: 'checkout-missing-user' }))
+      )
+    )
+    await t.action(internal.polarReconcile.reconcilePendingPurchases, {})
+    const purchase = await t.run(async (ctx) =>
+      ctx.db
+        .query('polarPurchases')
+        .withIndex('by_checkout', (q) => q.eq('checkoutId', 'checkout-missing-user'))
+        .unique()
+    )
+    expect(purchase?.status).toBe('failed')
+    expect(purchase?.failureReason).toBe('validation_rejected')
+    expect(alertLines(error)).toHaveLength(1)
   })
 })

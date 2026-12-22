@@ -19,53 +19,29 @@ export const tokenOperationValidator = v.union(
 export const getTokenBalance = query({
   args: {},
   handler: async (ctx) => {
-    // Return null immediately if running in an environment without auth
-    // This prevents any auth-related errors from being thrown
-    if (typeof ctx.auth === 'undefined') {
+    if (!ctx.auth || typeof ctx.auth.getUserIdentity !== "function") {
       return null;
     }
-    
-    try {
-      // Check if auth is available
-      if (!ctx.auth || typeof ctx.auth.getUserIdentity !== 'function') {
-        return null;
-      }
-      
-      let identity;
-      try {
-        identity = await ctx.auth.getUserIdentity();
-      } catch {
-        return null;
-      }
-      
-      if (!identity) {
-        // Return null for unauthenticated users
-        return null;
-      }
 
-      const user = await ctx.db
-        .query("users")
-        .withIndex("by_auth_id", (q) => q.eq("authId", identity.subject))
-        .first();
-
-      if (!user) {
-        return null;
-      }
-
-      return {
-        tokens: user.tokens ?? 0,
-        lifetimeUsed: user.lifetimeTokensUsed ?? 0,
-      };
-    } catch (error) {
-      // Log error details for debugging
-      console.error("[getTokenBalance] Error details:", {
-        message: error instanceof Error ? error.message : 'Unknown error',
-        stack: error instanceof Error ? error.stack : undefined,
-        error
-      });
-      // Return null on any error to prevent crashes
+    const identity = await ctx.auth.getUserIdentity();
+    if (!identity) {
+      // Return null for unauthenticated users
       return null;
     }
+
+    const user = await ctx.db
+      .query("users")
+      .withIndex("by_auth_id", (q) => q.eq("authId", identity.subject))
+      .first();
+
+    if (!user) {
+      return null;
+    }
+
+    return {
+      tokens: user.tokens ?? 0,
+      lifetimeUsed: user.lifetimeTokensUsed ?? 0,
+    };
   },
 });
 

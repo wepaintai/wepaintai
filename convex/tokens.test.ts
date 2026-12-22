@@ -8,6 +8,25 @@ import { modules } from './test.setup'
 
 const identity = { subject: 'auth-user-1' }
 
+function makePngBytes(width = 64, height = 64): Uint8Array<ArrayBuffer> {
+  const bytes = new Uint8Array(new ArrayBuffer(32))
+  bytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0)
+  bytes.set([0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52], 8)
+  const view = new DataView(bytes.buffer)
+  view.setUint32(16, width, false)
+  view.setUint32(20, height, false)
+  return bytes
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = ''
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i])
+  return btoa(binary)
+}
+
+const VALID_PNG_BASE64 = bytesToBase64(makePngBytes(64, 64))
+const VALID_PNG_DATA_URL = `data:image/png;base64,${VALID_PNG_BASE64}`
+
 function createTestBackend() {
   return convexTest(schema, modules)
 }
@@ -349,7 +368,6 @@ describe('AUD-006 atomic pre-provider AI token reservation', () => {
     )
 
     let providerCalls = 0
-    const tinyPngBase64 = btoa('PNGDATA12345')
     const fetchMock = vi.fn(async () => {
       providerCalls += 1
       await new Promise((resolve) => setTimeout(resolve, 15))
@@ -358,7 +376,7 @@ describe('AUD-006 atomic pre-provider AI token reservation', () => {
           candidates: [
             {
               content: {
-                parts: [{ inlineData: { mimeType: 'image/png', data: tinyPngBase64 } }],
+                parts: [{ inlineData: { mimeType: 'image/png', data: VALID_PNG_BASE64 } }],
               },
             },
           ],
@@ -368,11 +386,10 @@ describe('AUD-006 atomic pre-provider AI token reservation', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
 
-    const validBase64Png = btoa('A'.repeat(120))
     const args = {
       sessionId,
       prompt: 'neon city',
-      imageData: `data:image/png;base64,${validBase64Png}`,
+      imageData: VALID_PNG_DATA_URL,
     }
 
     const [first, second] = await Promise.all([
@@ -390,21 +407,34 @@ describe('AUD-006 atomic pre-provider AI token reservation', () => {
     expect(user?.lifetimeTokensUsed).toBe(1)
   })
 
-  test('refunds when the provider never accepted the request (Replicate 500, Gemini 429, missing merge layers)', async () => {
+  test('refunds when the provider never accepted the request (Replicate 500, Gemini 429, rejected merge) and rejects missing layers before debit', async () => {
     const { t, userId, asUser } = await seedUser(1)
     vi.stubEnv('REPLICATE_API_TOKEN', 'test-replicate-token')
     vi.stubEnv('GEMINI_API_KEY', 'test-gemini-key')
 
-    const sessionId = await t.run(async (ctx) =>
-      ctx.db.insert('paintingSessions', {
+    const { sessionId, layerId } = await t.run(async (ctx) => {
+      const sessionId = await ctx.db.insert('paintingSessions', {
         createdBy: userId,
         isPublic: false,
         canvasWidth: 800,
         canvasHeight: 600,
         strokeCounter: 0,
       })
-    )
-    const validBase64Png = btoa('B'.repeat(120))
+      const layerId = await ctx.db.insert('aiGeneratedImages', {
+        sessionId,
+        imageUrl: 'https://example.com/layer.png',
+        width: 64,
+        height: 64,
+        x: 0,
+        y: 0,
+        scale: 1,
+        rotation: 0,
+        opacity: 1,
+        layerOrder: 1,
+        createdAt: Date.now(),
+      })
+      return { sessionId, layerId }
+    })
 
     // 1. Replicate HTTP 500 on create refunds reserved token
     vi.stubGlobal(
@@ -414,7 +444,7 @@ describe('AUD-006 atomic pre-provider AI token reservation', () => {
     const repFailed = await asUser.action(api.aiGeneration.generateImage, {
       sessionId,
       prompt: 'test',
-      imageData: `data:image/png;base64,${validBase64Png}`,
+      imageData: VALID_PNG_DATA_URL,
     })
     expect(repFailed.success).toBe(false)
     expect(repFailed.error).toContain('refunded')
@@ -431,7 +461,7 @@ describe('AUD-006 atomic pre-provider AI token reservation', () => {
     const gemFailed = await asUser.action(api.geminiGeneration.generateImage, {
       sessionId,
       prompt: 'test',
-      imageData: `data:image/png;base64,${validBase64Png}`,
+      imageData: VALID_PNG_DATA_URL,
     })
     expect(gemFailed.success).toBe(false)
     expect(geminiFetch).toHaveBeenCalledOnce()
@@ -447,7 +477,7 @@ describe('AUD-006 atomic pre-provider AI token reservation', () => {
     const gemNetwork = await asUser.action(api.geminiGeneration.generateImage, {
       sessionId,
       prompt: 'test',
-      imageData: `data:image/png;base64,${validBase64Png}`,
+      imageData: VALID_PNG_DATA_URL,
     })
     expect(gemNetwork.success).toBe(false)
     expect((await t.run((ctx) => ctx.db.get(userId)))?.tokens).toBe(1)
@@ -457,19 +487,32 @@ describe('AUD-006 atomic pre-provider AI token reservation', () => {
     await expect(
       asUser.action(api.backgroundRemoval.removeBackground, {
         sessionId,
-        imageData: `data:image/png;base64,${validBase64Png}`,
+        imageData: VALID_PNG_DATA_URL,
       })
     ).rejects.toThrow('refunded')
     expect((await t.run((ctx) => ctx.db.get(userId)))?.tokens).toBe(1)
 
-    // 5. Image merge failure before the provider refunds reserved token
-    const mergeFailed = await asUser.action(api.imageMerger.mergeImages, {
+    // 5a. Missing merge layers are rejected BEFORE beginOperation (no row or debit churn)
+    const missingLayers = await asUser.action(api.imageMerger.mergeImages, {
       sessionId,
       firstLayerId: 'missing-1',
       secondLayerId: 'missing-2',
       mergeMode: 'full',
     })
+    expect(missingLayers.success).toBe(false)
+    expect((await t.run((ctx) => ctx.db.query('imageMerges').collect()))).toHaveLength(0)
+    expect((await t.run((ctx) => ctx.db.get(userId)))?.tokens).toBe(1)
+
+    // 5b. Image merge rejected at provider create refunds reserved token
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('upstream error', { status: 500 })))
+    const mergeFailed = await asUser.action(api.imageMerger.mergeImages, {
+      sessionId,
+      firstLayerId: layerId,
+      secondLayerId: layerId,
+      mergeMode: 'full',
+    })
     expect(mergeFailed.success).toBe(false)
+    expect(mergeFailed.error).toContain('refunded')
     expect((await t.run((ctx) => ctx.db.get(userId)))?.tokens).toBe(1)
 
     const statuses = await t.run(async (ctx) => [
@@ -478,5 +521,55 @@ describe('AUD-006 atomic pre-provider AI token reservation', () => {
       ...(await ctx.db.query('imageMerges').collect()).map((r) => r.status),
     ])
     expect(statuses).toEqual(['failed', 'failed', 'failed', 'failed', 'failed'])
+  })
+
+  test('refundOperation refuses completed and failed_billed rows and getTokenBalance handles auth states', async () => {
+    const { t, userId, asUser } = await seedUser(5)
+    expect(await t.query(api.tokens.getTokenBalance, {})).toBeNull()
+    expect(
+      await t.withIdentity({ subject: 'nonexistent-auth' }).query(api.tokens.getTokenBalance, {})
+    ).toBeNull()
+    expect(await asUser.query(api.tokens.getTokenBalance, {})).toEqual({
+      tokens: 5,
+      lifetimeUsed: 0,
+    })
+
+    const { completedId, billedId } = await t.run(async (ctx) => {
+      const sessionId = await ctx.db.insert('paintingSessions', {
+        createdBy: userId,
+        isPublic: false,
+        canvasWidth: 64,
+        canvasHeight: 64,
+        strokeCounter: 0,
+      })
+      const completedId = await ctx.db.insert('aiGenerations', {
+        sessionId,
+        userId: identity.subject,
+        status: 'completed',
+        createdAt: Date.now(),
+      })
+      const billedId = await ctx.db.insert('aiGenerations', {
+        sessionId,
+        userId: identity.subject,
+        status: 'failed_billed',
+        createdAt: Date.now(),
+      })
+      return { completedId, billedId }
+    })
+
+    for (const operationId of [completedId, billedId]) {
+      await asUser.mutation(internal.tokens.consumeTokensForOperation, {
+        operationId,
+        operationType: 'ai-generation',
+      })
+      const refundResult = await t.mutation(internal.aiOperations.refundOperation, {
+        operationId,
+        operationType: 'ai-generation',
+        reason: 'should be blocked',
+      })
+      expect(refundResult).toEqual({ refunded: false })
+    }
+
+    expect((await t.run((ctx) => ctx.db.get(userId)))?.tokens).toBe(3)
   })
 })

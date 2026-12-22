@@ -10,9 +10,17 @@ import {
   cancelPrediction,
   createPrediction,
   extractOutputUrl,
+  fetchAndValidateReplicateImage,
   isModerationError,
   pollPrediction,
+  sanitizeErrorMessage,
+  sanitizeProviderError,
 } from "./replicate";
+
+const AI_GEN_DEBUG = process.env.AI_GEN_DEBUG === "true";
+function debugLog(...args: unknown[]) {
+  if (AI_GEN_DEBUG) console.log(...args);
+}
 
 // Internal-only query to resolve layer storage URLs for the mergeImages action.
 // Never exposed publicly because it returns signed Convex _storage URLs.
@@ -71,10 +79,10 @@ export const mergeImages = action({
     ctx,
     args,
   ): Promise<{ success: boolean; imageUrl?: string; storageId?: Id<"_storage">; error?: string }> => {
-    console.log('[IMAGE-MERGE] mergeImages action called with:', {
+    debugLog("[IMAGE-MERGE] mergeImages action called with:", {
       firstLayerId: args.firstLayerId,
       secondLayerId: args.secondLayerId,
-      mergeMode: args.mergeMode
+      mergeMode: args.mergeMode,
     });
 
     const access = await ctx.runQuery(internal.sessionAuth.verifySessionAccess, {
@@ -87,7 +95,6 @@ export const mergeImages = action({
       return { success: false, error: "Session not found" };
     }
     if (access.status === "unauthenticated") {
-      console.error('[IMAGE-MERGE] User not authenticated');
       return { success: false, error: "Please sign in to use image merging." };
     }
     if (access.status !== "ok") {
@@ -97,9 +104,48 @@ export const mergeImages = action({
     // Get Replicate API token from environment before reserving tokens
     const replicateToken = process.env.REPLICATE_API_TOKEN;
     if (!replicateToken) {
-      console.error("REPLICATE_API_TOKEN not configured");
+      console.error("[IMAGE-MERGE] REPLICATE_API_TOKEN not configured");
       return { success: false, error: "Image merging not configured" };
     }
+
+    // Validate layers exist and resolve their URLs BEFORE reserving tokens or
+    // creating an operation row (prevents free refund-loop DB spam).
+    const [firstLayerResult, secondLayerResult, controlLayerResult] = await Promise.all([
+      ctx.runQuery(internal.imageMerger.getLayerImageUrl, {
+        sessionId: args.sessionId,
+        layerId: args.firstLayerId,
+        guestKey: args.guestKey,
+        editKey: args.editKey,
+      }),
+      ctx.runQuery(internal.imageMerger.getLayerImageUrl, {
+        sessionId: args.sessionId,
+        layerId: args.secondLayerId,
+        guestKey: args.guestKey,
+        editKey: args.editKey,
+      }),
+      args.controlLayerId
+        ? ctx.runQuery(internal.imageMerger.getLayerImageUrl, {
+            sessionId: args.sessionId,
+            layerId: args.controlLayerId,
+            guestKey: args.guestKey,
+            editKey: args.editKey,
+          })
+        : Promise.resolve(null),
+    ]);
+
+    if (!firstLayerResult?.url) {
+      return { success: false, error: "First layer not found or has no image." };
+    }
+    if (!secondLayerResult?.url) {
+      return { success: false, error: "Second layer not found or has no image." };
+    }
+    if (args.controlLayerId && !controlLayerResult?.url) {
+      return { success: false, error: "Control layer not found or has no image." };
+    }
+
+    const firstImageUrl = firstLayerResult.url;
+    const secondImageUrl = secondLayerResult.url;
+    const controlImageUrl = controlLayerResult?.url ?? undefined;
 
     // Insert the operation row and reserve 1 token atomically BEFORE any
     // provider spending. Users without tokens never get a row.
@@ -133,54 +179,6 @@ export const mergeImages = action({
 
     let predictionId: string | null = null;
     try {
-      // Get the image URLs for both layers and optional control layer
-      let firstImageUrl: string;
-      let secondImageUrl: string;
-      let controlImageUrl: string | undefined;
-
-      try {
-        const [firstLayerResult, secondLayerResult, controlLayerResult] = await Promise.all([
-          ctx.runQuery(internal.imageMerger.getLayerImageUrl, {
-            sessionId: args.sessionId,
-            layerId: args.firstLayerId,
-            guestKey: args.guestKey,
-            editKey: args.editKey,
-          }),
-          ctx.runQuery(internal.imageMerger.getLayerImageUrl, {
-            sessionId: args.sessionId,
-            layerId: args.secondLayerId,
-            guestKey: args.guestKey,
-            editKey: args.editKey,
-          }),
-          args.controlLayerId
-            ? ctx.runQuery(internal.imageMerger.getLayerImageUrl, {
-                sessionId: args.sessionId,
-                layerId: args.controlLayerId,
-                guestKey: args.guestKey,
-                editKey: args.editKey,
-              })
-            : Promise.resolve(null),
-        ]);
-
-        if (!firstLayerResult || !firstLayerResult.url) {
-          throw new Error(`First layer ${args.firstLayerId} not found or has no URL`);
-        }
-
-        if (!secondLayerResult || !secondLayerResult.url) {
-          throw new Error(`Second layer ${args.secondLayerId} not found or has no URL`);
-        }
-
-        firstImageUrl = firstLayerResult.url;
-        secondImageUrl = secondLayerResult.url;
-
-        if (controlLayerResult && controlLayerResult.url) {
-          controlImageUrl = controlLayerResult.url;
-        }
-      } catch (error) {
-        console.error('[IMAGE-MERGE] Failed to get layer image URLs:', error);
-        return await fail("Failed to get layer images.", "refund");
-      }
-
       const input: Record<string, unknown> = {
         image_1: firstImageUrl,
         image_2: secondImageUrl,
@@ -191,12 +189,19 @@ export const mergeImages = action({
         input.control_image = controlImageUrl;
       }
 
+      const modelVersion =
+        process.env.REPLICATE_IMAGE_MERGER_VERSION ||
+        "db2c826b6a7215fd31695acb73b5b2c91a077f88a2a264c003745e62901e2867";
+
       const created = await createPrediction(replicateToken, {
-        version: "db2c826b6a7215fd31695acb73b5b2c91a077f88a2a264c003745e62901e2867", // fofr/image-merger latest version
+        version: modelVersion, // fofr/image-merger version
         input,
       });
       if (created.kind === "rejected") {
-        console.error("[IMAGE-MERGE] Replicate rejected the request:", created.httpStatus, created.message);
+        console.error("[IMAGE-MERGE] Replicate rejected the request:", {
+          httpStatus: created.httpStatus,
+          message: created.message,
+        });
         return await fail("Failed to start image merge.", "refund");
       }
       predictionId = created.id;
@@ -210,14 +215,16 @@ export const mergeImages = action({
 
       const result = await pollPrediction(replicateToken, predictionId);
       if (result.kind === "timeout" || result.kind === "poll_error") {
-        if (result.kind === "poll_error") console.error('[IMAGE-MERGE] Status polling failed:', result.message);
+        if (result.kind === "poll_error") {
+          console.error("[IMAGE-MERGE] Status polling failed:", result.message);
+        }
         await cancelPrediction(replicateToken, predictionId);
         return await fail("Merge timed out and was canceled.", "billed");
       }
       if (result.kind === "failed") {
         const message = isModerationError(result.error)
           ? "Content moderation flagged these images. Please try different images."
-          : `Merge failed: ${result.error}.`;
+          : `Merge failed: ${sanitizeProviderError(result.error)}.`;
         return await fail(message, "billed");
       }
 
@@ -226,20 +233,18 @@ export const mergeImages = action({
         return await fail("Replicate returned an invalid result.", "billed");
       }
 
-      // Download into Convex storage so the result URL doesn't expire (the
-      // provider URL is short-lived). The provider already billed this
-      // request, so a storage failure is failed_billed rather than refunded.
+      // Download & validate into Convex storage so the result URL doesn't
+      // expire and non-image payloads cannot be stored.
       let finalUrl: string | null = null;
       let storedId: Id<"_storage"> | null = null;
       try {
-        const imageResponse = await fetch(imageUrl);
-        if (!imageResponse.ok) {
-          throw new Error(`Failed to download image: ${imageResponse.statusText}`);
-        }
-        storedId = await ctx.storage.store(await imageResponse.blob());
+        const downloaded = await fetchAndValidateReplicateImage(imageUrl);
+        storedId = await ctx.storage.store(
+          new Blob([downloaded.bytes], { type: downloaded.mimeType }),
+        );
         finalUrl = await ctx.storage.getUrl(storedId);
       } catch (error) {
-        console.error("[IMAGE-MERGE] Error storing image:", error);
+        console.error("[IMAGE-MERGE] Error storing image:", sanitizeErrorMessage(error));
       }
       if (!storedId || !finalUrl) {
         if (storedId) await ctx.storage.delete(storedId).catch(() => {});
@@ -248,34 +253,41 @@ export const mergeImages = action({
 
       // Records the output blob with the status, or deletes it if the result
       // can't be written.
-      const completion = await ctx.runMutation(internal.aiOperations.completeOperation, {
-        operationType: "image-merge",
-        operationId: mergeId,
-        resultImageUrl: finalUrl,
-        resultStorageId: storedId,
-        guestKey: args.guestKey,
-        editKey: args.editKey,
-      });
+      let completion: "completed" | "access_lost" | "already_terminal" | "not_found";
+      try {
+        completion = await ctx.runMutation(internal.aiOperations.completeOperation, {
+          operationType: "image-merge",
+          operationId: mergeId,
+          resultImageUrl: finalUrl,
+          resultStorageId: storedId,
+          guestKey: args.guestKey,
+          editKey: args.editKey,
+        });
+      } catch (error) {
+        await ctx.storage.delete(storedId).catch(() => {});
+        throw error;
+      }
       if (completion !== "completed") {
         return {
           success: false,
           error:
             completion === "access_lost"
-              ? "You no longer have access to this painting, so the result was discarded."
-              : "This merge was already finalized.",
+              ? `You no longer have access to this painting, so the result was discarded. ${BILLED_FAILURE_NOTE}`
+              : `This merge was already finalized. ${BILLED_FAILURE_NOTE}`,
         };
       }
 
       return { success: true, imageUrl: finalUrl, storageId: storedId };
     } catch (error) {
-      console.error("[IMAGE-MERGE] Image merge error:", error instanceof Error ? error.message : String(error));
+      console.error("[IMAGE-MERGE] Image merge error:", sanitizeErrorMessage(error));
       if (predictionId) await cancelPrediction(replicateToken, predictionId);
       return await fail("An error occurred during merge.", predictionId ? "billed" : "refund");
     }
   },
 });
 
-// Query to get image merges for a session
+// Query to get recent image merges for a session with safe public projection
+// (never exposing raw userId, replicateId, or internal error strings).
 export const getSessionMerges = query({
   args: {
     sessionId: v.id("paintingSessions"),
@@ -287,10 +299,46 @@ export const getSessionMerges = query({
     if (!(await canReadSession(ctx, session, args.guestKey, args.editKey))) {
       return [];
     }
-    return await ctx.db
+    const merges = await ctx.db
       .query("imageMerges")
       .withIndex("by_session", (q) => q.eq("sessionId", args.sessionId))
       .order("desc")
       .take(10);
+
+    return await Promise.all(
+      merges.map(async (m) => {
+        let storageId = m.mergedImageStorageId;
+        if (!storageId && m.placedImageId) {
+          const layer = await ctx.db.get(m.placedImageId);
+          if (layer && layer.sessionId === args.sessionId) {
+            storageId = layer.storageId;
+          }
+        }
+        const isManagedStorage =
+          m.mergedImageStorageId !== undefined ||
+          m.placedImageId !== undefined ||
+          m.placedAt !== undefined ||
+          m.outputExpiresAt !== undefined;
+        const resolvedUrl = storageId
+          ? ((await ctx.storage.getUrl(storageId)) ?? undefined)
+          : isManagedStorage
+            ? undefined
+            : m.resultImageUrl;
+
+        return {
+          _id: m._id,
+          sessionId: m.sessionId,
+          firstLayerId: m.firstLayerId,
+          secondLayerId: m.secondLayerId,
+          controlLayerId: m.controlLayerId,
+          mergeMode: m.mergeMode,
+          status: m.status,
+          resultImageUrl: m.status === "completed" ? resolvedUrl : undefined,
+          mergedImageStorageId: storageId,
+          createdAt: m.createdAt,
+          completedAt: m.completedAt,
+        };
+      }),
+    );
   },
 });
