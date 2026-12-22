@@ -18,6 +18,7 @@ export interface StableStrokeLike {
   strokeOrder: number
   isEraser?: boolean
   colorMode?: string
+  coordSpace?: string
 }
 
 function sameStroke(a: StableStrokeLike, b: StableStrokeLike): boolean {
@@ -29,6 +30,7 @@ function sameStroke(a: StableStrokeLike, b: StableStrokeLike): boolean {
     a.strokeOrder !== b.strokeOrder ||
     a.isEraser !== b.isEraser ||
     a.colorMode !== b.colorMode ||
+    a.coordSpace !== b.coordSpace ||
     a.points.length !== b.points.length
   ) {
     return false
@@ -63,6 +65,12 @@ export function reuseStableStrokes<T extends StableStrokeLike>(
 /**
  * Stateful wrapper around `reuseStableStrokes` (memoize-one style): each call
  * reuses instances from the previous call's result.
+ *
+ * Preserves the previous id map across transient `undefined` gaps (e.g. while
+ * a Convex `useQuery` resubscribes after guest-key claim on sign-in) so
+ * unchanged strokes keep their object identities and path cache entries.
+ * Switching to another session naturally replaces the map on the first
+ * resolved stroke array.
  */
 export function createStableStrokeReuser<T extends StableStrokeLike>(): (
   next: readonly T[] | undefined
@@ -70,7 +78,6 @@ export function createStableStrokeReuser<T extends StableStrokeLike>(): (
   let previous = new Map<string, T>()
   return (next) => {
     if (!next) {
-      previous = new Map()
       return undefined
     }
     const { strokes, byId } = reuseStableStrokes(previous, next)

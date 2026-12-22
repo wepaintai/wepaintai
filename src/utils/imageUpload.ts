@@ -3,7 +3,13 @@ import { getErrorMessage } from './errorMessage'
 
 export const MAX_FILE_SIZE = 5 * 1024 * 1024 // 5MB
 export const MAX_IMAGE_DIMENSION = 4096 // Longest edge; larger images are downscaled client-side
-export const ACCEPTED_TYPES = ['image/png', 'image/jpeg', 'image/jpg', 'image/gif', 'image/webp']
+export const ACCEPTED_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp']
+
+/** Normalize legacy non-standard MIME aliases before canvas encoding or upload. */
+export function normalizeImageMimeType(mimeType: string): string {
+  const lower = mimeType.toLowerCase()
+  return lower === 'image/jpg' ? 'image/jpeg' : lower
+}
 
 export interface ImageUploadOptions {
   sessionId: Id<"paintingSessions">
@@ -55,7 +61,8 @@ export function getImageUploadEndpoint(
 }
 
 export function validateImageFile(file: File): { valid: boolean; error?: string } {
-  if (!ACCEPTED_TYPES.includes(file.type)) {
+  const normalizedType = normalizeImageMimeType(file.type)
+  if (!ACCEPTED_TYPES.includes(normalizedType)) {
     return { valid: false, error: 'Please select a valid image file (PNG, JPG, GIF, WebP)' }
   }
 
@@ -121,7 +128,9 @@ export function resizeImageToFitCanvas(
       // Draw resized image
       ctx.drawImage(img, 0, 0, newWidth, newHeight)
       
-      // Convert to blob
+      // Convert to blob (normalize non-standard image/jpg -> image/jpeg and avoid GIF re-encode)
+      const normalizedType = normalizeImageMimeType(file.type)
+      const outputType = normalizedType === 'image/gif' ? 'image/png' : normalizedType
       canvas.toBlob(
         (blob) => {
           if (blob) {
@@ -130,7 +139,7 @@ export function resizeImageToFitCanvas(
             reject(new Error('Failed to create blob'))
           }
         },
-        file.type,
+        outputType,
         0.9 // Quality for JPEG/WebP
       )
     }
@@ -171,8 +180,9 @@ export function downscaleImage(
 
       ctx.drawImage(img, 0, 0, newWidth, newHeight)
 
-      // Canvas can't re-encode GIFs; fall back to PNG for anything it can't produce
-      const outputType = file.type === 'image/gif' ? 'image/png' : file.type
+      // Canvas can't re-encode GIFs; normalize legacy image/jpg -> image/jpeg
+      const normalizedType = normalizeImageMimeType(file.type)
+      const outputType = normalizedType === 'image/gif' ? 'image/png' : normalizedType
       canvas.toBlob(
         (blob) => {
           if (blob) {
@@ -236,7 +246,7 @@ export async function uploadImageFile(
     // Preserve original resolution up to MAX_IMAGE_DIMENSION; downscale anything larger
     // so huge images don't flood the canvas/AI pipeline at full resolution
     let fileToUpload: File | Blob = file
-    let mimeType = file.type
+    let mimeType = normalizeImageMimeType(file.type)
     if (Math.max(originalDimensions.width, originalDimensions.height) > MAX_IMAGE_DIMENSION) {
       const resized = await downscaleImage(file)
       fileToUpload = resized.blob

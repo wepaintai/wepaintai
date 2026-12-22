@@ -122,6 +122,52 @@ describe('partitionSessionImages', () => {
     expect(result.aiImages[1].layerOrder).toBe(4)
   })
 
+  test('prefers freshly signed url over stale persisted imageUrl for AI images', () => {
+    const sessionId = 'session_fresh_url' as Id<'paintingSessions'>
+    const raw: RawSessionImageRecord[] = [
+      {
+        _id: 'ai_fresh',
+        _creationTime: 100,
+        sessionId,
+        storageId: 'storage_1' as Id<'_storage'>,
+        imageUrl: 'https://stale.example/expired-signature.png',
+        url: 'https://fresh.example/signed-now.png',
+        width: 512,
+        height: 512,
+        x: 256,
+        y: 256,
+        scale: 1,
+        rotation: 0,
+        opacity: 1,
+        layerOrder: 1,
+        type: 'ai-generated',
+      },
+      {
+        _id: 'ai_fallback',
+        _creationTime: 200,
+        sessionId,
+        storageId: null,
+        imageUrl: 'https://legacy.example/fallback.png',
+        url: null,
+        width: 512,
+        height: 512,
+        x: 256,
+        y: 256,
+        scale: 1,
+        rotation: 0,
+        opacity: 1,
+        layerOrder: 2,
+        type: 'ai-generated',
+      },
+    ]
+
+    const { aiImages } = partitionSessionImages(raw)
+    expect(aiImages[0].imageUrl).toBe('https://fresh.example/signed-now.png')
+    expect(aiImages[0].url).toBe('https://fresh.example/signed-now.png')
+    expect(aiImages[1].imageUrl).toBe('https://legacy.example/fallback.png')
+    expect(aiImages[1].url).toBe('https://legacy.example/fallback.png')
+  })
+
   test('maintains exact AI-image field parity with api.images.getAIGeneratedImages', async () => {
     const t = convexTest(schema, modules)
     const guestKey = 'guest-parity-secret'

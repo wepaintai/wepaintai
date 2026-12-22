@@ -3,7 +3,7 @@ import { api } from "../../convex/_generated/api";
 import { Id } from "../../convex/_generated/dataModel";
 import type { FunctionArgs } from "convex/server";
 import { useCallback, useMemo, useSyncExternalStore } from "react";
-import { getEditKey, getGuestKey, subscribeEditKeys } from "../utils/guestKey";
+import { getEditKey, getGuestKey, subscribeEditKeys, subscribeGuestKeys } from "../utils/guestKey";
 
 export interface ImageTransformUpdate {
   x?: number;
@@ -133,13 +133,14 @@ export function partitionSessionImages(
 
   for (const raw of rawImages) {
     if (raw.type === "ai-generated") {
-      const resolvedUrl = raw.imageUrl ?? raw.url ?? "";
+      // Prefer freshly signed storage URL (`raw.url`) over stale persisted `raw.imageUrl`
+      const resolvedUrl = raw.url ?? raw.imageUrl ?? "";
       const aiImage: AISessionImage = {
         _id: raw._id as Id<"aiGeneratedImages">,
         _creationTime: raw._creationTime,
         sessionId: raw.sessionId,
         imageUrl: resolvedUrl,
-        url: raw.url ?? resolvedUrl,
+        url: resolvedUrl,
         width: raw.width,
         height: raw.height,
         x: raw.x,
@@ -193,10 +194,15 @@ export function useSessionImages(
   sessionId: Id<"paintingSessions"> | null,
   options?: UseSessionImagesOptions
 ) {
+  const storedGuestKey = useSyncExternalStore(
+    subscribeGuestKeys,
+    () => getGuestKey(sessionId),
+    () => null,
+  );
   const guestKey =
     options && "guestKey" in options
       ? options.guestKey
-      : getGuestKey(sessionId) || undefined;
+      : storedGuestKey || undefined;
   const storedEditKey = useSyncExternalStore(
     subscribeEditKeys,
     () => getEditKey(sessionId),

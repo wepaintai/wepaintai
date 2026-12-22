@@ -44,8 +44,8 @@ export interface SyncStatus {
 
 type AddStrokeArgs = FunctionArgs<typeof api.strokes.addStroke>;
 type StrokeId = FunctionReturnType<typeof api.strokes.addStroke>;
-/** Queued stroke arguments: never carry the edit-link secret. */
-type StoredStrokeArgs = Omit<AddStrokeArgs, "editKey">;
+/** Queued stroke arguments: never carry the edit-link secret or caller userId. */
+type StoredStrokeArgs = Omit<AddStrokeArgs, "editKey" | "userId">;
 
 interface PendingStroke {
   args: StoredStrokeArgs;
@@ -114,11 +114,12 @@ function persistQueue() {
 }
 
 /**
- * Split stroke args into the storable part and the edit-link marker. The key
- * itself is discarded here, so it never reaches the queue or localStorage.
+ * Split stroke args into the storable part and the edit-link marker. The edit
+ * key and client userId are discarded here (the backend derives userId from
+ * ctx.auth, and editKey is re-read from sessionStorage at replay time).
  */
 function toPendingStroke(args: AddStrokeArgs): Omit<PendingStroke, "resolve"> {
-  const { editKey, ...rest } = args;
+  const { editKey, userId: _userId, ...rest } = args;
   return { args: rest, usesEditLink: !!editKey };
 }
 
@@ -183,6 +184,45 @@ function rehydrateQueue() {
   }
 }
 rehydrateQueue();
+
+function triggerAutoReplay() {
+  if (pendingStrokes.length > 0 || state.status === "error") {
+    void retrySync();
+  }
+}
+
+/**
+ * Automatically replay queued strokes when the Convex WebSocket transitions
+ * from disconnected -> connected or the browser regains network connectivity.
+ */
+function installReconnectReplay() {
+  if (typeof window === "undefined") return;
+
+  let wasWebSocketConnected: boolean | null = null;
+  try {
+    if (typeof convexHigh.connectionState === "function") {
+      wasWebSocketConnected = convexHigh.connectionState().isWebSocketConnected;
+    }
+  } catch {
+    // Best-effort initial read
+  }
+
+  if (typeof convexHigh.subscribeToConnectionState === "function") {
+    convexHigh.subscribeToConnectionState((connState) => {
+      const isConnected = connState.isWebSocketConnected;
+      const reconnected = wasWebSocketConnected === false && isConnected;
+      wasWebSocketConnected = isConnected;
+      if (reconnected) {
+        triggerAutoReplay();
+      }
+    });
+  }
+
+  if (typeof window.addEventListener === "function") {
+    window.addEventListener("online", triggerAutoReplay);
+  }
+}
+installReconnectReplay();
 
 /**
  * Distinguish auth failures from transient network errors. Backend auth
@@ -317,10 +357,29 @@ export async function retrySync(): Promise<boolean> {
         entry.resolve?.(strokeId);
         setState({});
       } catch (error) {
+        // Verify entry is still in the queue before mutating error/poison state:
+        // dropEditLinkStrokes or discardPendingStrokes may have removed it while
+        // the mutation was in flight.
+        if (!pendingStrokes.includes(entry)) {
+          continue;
+        }
         const kind = classifySyncError(error);
+        let verifiedAuthenticated = false;
+        if (kind === "auth") {
+          try {
+            const user = await convexHigh.query(api.auth.getCurrentUser, {});
+            verifiedAuthenticated = user !== null && user !== undefined;
+          } catch {
+            // Probe failed (e.g. network down) — treat as unverified so we keep retrying
+          }
+          if (!pendingStrokes.includes(entry)) {
+            continue;
+          }
+        }
         const poison =
           isNonRetryableError(error) ||
-          (kind === "unknown" && ++headFailureCount >= MAX_POISON_RETRIES);
+          ((kind === "unknown" || verifiedAuthenticated) &&
+            ++headFailureCount >= MAX_POISON_RETRIES);
         if (poison) {
           // Drop it so one permanently-failing stroke can't jam the queue —
           // every later stroke would otherwise be stuck behind it forever.

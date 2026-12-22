@@ -1,11 +1,16 @@
 import { afterEach, describe, expect, test, vi } from 'vitest'
 import {
+  GUEST_KEYS_STORAGE,
   consumeEditKeyFromWindowUrl,
   getEditKey,
+  getGuestKey,
   parseEditKeyFromUrl,
   removeEditKey,
+  removeGuestKey,
   setEditKey,
+  setGuestKey,
   subscribeEditKeys,
+  subscribeGuestKeys,
 } from './guestKey'
 
 describe('parseEditKeyFromUrl', () => {
@@ -143,5 +148,56 @@ describe('editKey storage and URL consumption', () => {
     expect(consumeEditKeyFromWindowUrl('sess-1')).toBeNull()
     expect(getEditKey('sess-1')).toBeNull()
     expect(replaceState).toHaveBeenCalledWith(null, '', '/')
+  })
+})
+
+describe('guestKey storage resilience and subscriptions', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  test('recovers cleanly from corrupt or non-object localStorage values', () => {
+    const store = new Map<string, string>([[GUEST_KEYS_STORAGE, '{not-valid-json']])
+    vi.stubGlobal('window', {
+      localStorage: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => store.set(k, v),
+        removeItem: (k: string) => store.delete(k),
+      },
+    })
+
+    expect(getGuestKey('sess-1')).toBeNull()
+    expect(() => setGuestKey('sess-1', 'key-1')).not.toThrow()
+    expect(getGuestKey('sess-1')).toBe('key-1')
+
+    // Non-object JSON (e.g. "null" or array) also fails safe
+    store.set(GUEST_KEYS_STORAGE, '["unexpected"]')
+    expect(getGuestKey('sess-1')).toBeNull()
+  })
+
+  test('subscribeGuestKeys notifies subscribers on setGuestKey and removeGuestKey', () => {
+    const store = new Map<string, string>()
+    vi.stubGlobal('window', {
+      localStorage: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => store.set(k, v),
+        removeItem: (k: string) => store.delete(k),
+      },
+    })
+
+    const listener = vi.fn()
+    const unsubscribe = subscribeGuestKeys(listener)
+
+    setGuestKey('sess-sub', 'secret-1')
+    expect(getGuestKey('sess-sub')).toBe('secret-1')
+    expect(listener).toHaveBeenCalledTimes(1)
+
+    removeGuestKey('sess-sub')
+    expect(getGuestKey('sess-sub')).toBeNull()
+    expect(listener).toHaveBeenCalledTimes(2)
+
+    unsubscribe()
+    setGuestKey('sess-sub', 'secret-2')
+    expect(listener).toHaveBeenCalledTimes(2)
   })
 })

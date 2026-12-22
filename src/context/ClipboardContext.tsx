@@ -6,6 +6,8 @@ type ClipboardContextValue = {
   isMouseOverToolboxRef: React.MutableRefObject<boolean>;
   setIsMouseOverToolbox: (value: boolean) => void;
   isAIModalOpenRef: React.MutableRefObject<boolean>;
+  isAnyModalOpenRef: React.MutableRefObject<boolean>;
+  setModalOpen: (value: boolean) => void;
 };
 
 const ClipboardContext = createContext<ClipboardContextValue | null>(null);
@@ -21,19 +23,31 @@ export function useClipboardContext(): ClipboardContextValue {
 export function ClipboardProvider({
   children,
   isAIModalOpen,
+  isAnyModalOpen,
 }: {
   children: ReactNode;
   isAIModalOpen: boolean;
+  isAnyModalOpen?: boolean;
 }) {
   // Store hover/modal flags in refs so mouseenter/mouseleave transitions
   // never trigger React re-renders of the entire canvas or toolbox trees.
   const isMouseOverCanvasRef = useRef(false);
   const isMouseOverToolboxRef = useRef(false);
   const isAIModalOpenRef = useRef(isAIModalOpen);
+  const isAnyModalOpenRef = useRef(isAnyModalOpen ?? isAIModalOpen);
 
   useEffect(() => {
     isAIModalOpenRef.current = isAIModalOpen;
-  }, [isAIModalOpen]);
+    if (isAnyModalOpen === undefined) {
+      isAnyModalOpenRef.current = isAIModalOpen;
+    }
+  }, [isAIModalOpen, isAnyModalOpen]);
+
+  useEffect(() => {
+    if (isAnyModalOpen !== undefined) {
+      isAnyModalOpenRef.current = isAnyModalOpen;
+    }
+  }, [isAnyModalOpen]);
 
   const setIsMouseOverCanvas = useCallback((value: boolean) => {
     isMouseOverCanvasRef.current = value;
@@ -43,6 +57,10 @@ export function ClipboardProvider({
     isMouseOverToolboxRef.current = value;
   }, []);
 
+  const setModalOpen = useCallback((value: boolean) => {
+    isAnyModalOpenRef.current = value;
+  }, []);
+
   const value = useMemo<ClipboardContextValue>(
     () => ({
       isMouseOverCanvasRef,
@@ -50,8 +68,10 @@ export function ClipboardProvider({
       isMouseOverToolboxRef,
       setIsMouseOverToolbox,
       isAIModalOpenRef,
+      isAnyModalOpenRef,
+      setModalOpen,
     }),
-    [setIsMouseOverCanvas, setIsMouseOverToolbox],
+    [setIsMouseOverCanvas, setIsMouseOverToolbox, setModalOpen],
   );
 
   return (

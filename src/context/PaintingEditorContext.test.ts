@@ -15,6 +15,7 @@ interface MockP2PInstance {
   options: P2PManagerOptions
   init: ReturnType<typeof vi.fn>
   destroy: ReturnType<typeof vi.fn>
+  disconnectPeer: ReturnType<typeof vi.fn>
   sendPacket: ReturnType<typeof vi.fn>
   sendCursorPacket: ReturnType<typeof vi.fn>
   getMetrics: ReturnType<typeof vi.fn>
@@ -61,6 +62,7 @@ vi.mock('../lib/presenceClient', () => ({
     if (value) presenceState.self.set(sessionId, value)
     else presenceState.self.delete(sessionId)
   },
+  subscribePresenceAuth: () => () => {},
   useSelfPresenceId: (sessionId: string | null | undefined) =>
     sessionId ? presenceState.self.get(sessionId)?.presenceId : undefined,
 }))
@@ -115,6 +117,7 @@ vi.mock('../lib/webrtc/P2PManager', () => ({
       this.options.onModeChanged?.('mesh')
     })
     destroy = vi.fn(async () => undefined)
+    disconnectPeer = vi.fn()
     sendPacket = vi.fn()
     sendCursorPacket = vi.fn()
     getMetrics = vi.fn(() => ({
@@ -361,6 +364,7 @@ describe('buildEditorLayers', () => {
         visible: true,
         opacity: 1,
         order: 0,
+        createdAt: 10,
       },
       {
         id: 'upload_1',
@@ -369,6 +373,7 @@ describe('buildEditorLayers', () => {
         visible: false,
         opacity: 0,
         order: 1,
+        createdAt: 20,
         thumbnailUrl: 'https://cdn.example/pic.png',
       },
       {
@@ -378,6 +383,7 @@ describe('buildEditorLayers', () => {
         visible: true,
         opacity: 0.75,
         order: 2,
+        createdAt: 30,
         thumbnailUrl: 'https://cdn.example/ai.png',
       },
     ])
@@ -565,25 +571,25 @@ describe('PaintingEditorContext deduplication & single-lifecycle invariants', ()
 
     const { rerender, unmount } = mountTree(React.createElement(EditorHarness))
 
-    // Exactly 1 concurrent active subscription per logical dataset (8 total vs 21 previously)
+    // Exactly 1 concurrent active subscription per logical dataset (7 total; unused viewerAcks removed)
     expect(activeSubscriptions.get(fnKey(api.auth.getCurrentUser))).toBe(1)
     expect(activeSubscriptions.get(fnKey(api.paintingSessions.getSession))).toBe(1)
     expect(activeSubscriptions.get(fnKey(api.strokes.getSessionStrokes))).toBe(1)
     expect(activeSubscriptions.get(fnKey(api.presence.getSessionPresence))).toBe(1)
     expect(activeSubscriptions.get(fnKey(api.strokes.getUndoRedoAvailability))).toBe(1)
-    expect(activeSubscriptions.get(fnKey(api.viewerAcks.getViewerState))).toBe(1)
     expect(activeSubscriptions.get(fnKey(api.images.getSessionImages))).toBe(1)
     expect(activeSubscriptions.get(fnKey(api.paintLayers.getPaintLayers))).toBe(1)
     const totalActiveSubscriptions = Array.from(activeSubscriptions.values()).reduce(
       (sum, count) => sum + count,
       0
     )
-    expect(totalActiveSubscriptions).toBe(8)
+    expect(totalActiveSubscriptions).toBe(7)
 
     // Redundant/unused queries are never subscribed
     expect(activeSubscriptions.get(fnKey(api.images.getAIGeneratedImages))).toBeUndefined()
-    expect(activeSubscriptions.get(fnKey(api.paintLayer.getPaintLayerSettings))).toBeUndefined()
+    expect(activeSubscriptions.get('paintLayer:getPaintLayerSettings')).toBeUndefined()
     expect(activeSubscriptions.get(fnKey(api.liveStrokes.getLiveStrokes))).toBeUndefined()
+    expect(activeSubscriptions.get(fnKey(api.viewerAcks.getViewerState))).toBeUndefined()
 
     // All editor consumers share identical references
     expect(canvasSnapshot).toBe(viewSnapshot)
@@ -612,7 +618,7 @@ describe('PaintingEditorContext deduplication & single-lifecycle invariants', ()
     )
     expect(canvasSnapshot!.strokes.map((s) => s._id)).toEqual(['stroke_1'])
     expect(viewSnapshot!.rawStrokes.map((s) => s._id)).toEqual(['stroke_1', 'stroke_2'])
-    expect(activeSubscriptions.size).toBe(8)
+    expect(activeSubscriptions.size).toBe(7)
 
     // Our presence row was established (updatePresence returned a leave token)
     presenceState.self.set(sessionId, { presenceId: 'pres_self', leaveToken: 'leave-token' })
@@ -899,13 +905,12 @@ describe('PaintingEditorContext deduplication & single-lifecycle invariants', ()
       api.strokes.getSessionStrokes,
       api.presence.getSessionPresence,
       api.strokes.getUndoRedoAvailability,
-      api.viewerAcks.getViewerState,
       api.images.getSessionImages,
       api.paintLayers.getPaintLayers,
     ]) {
       expect(activeSubscriptions.get(fnKey(ref))).toBe(1)
     }
-    expect(activeSubscriptions.size).toBe(8)
+    expect(activeSubscriptions.size).toBe(7)
 
     // StrictMode mounts effects twice; exactly one manager is left alive and
     // it is the one the editor sends through.
@@ -921,6 +926,7 @@ describe('PaintingEditorContext deduplication & single-lifecycle invariants', ()
     expect(windowListeners.get('pagehide')?.size).toBe(1)
     // The simulated unmount/remount must not leave the session
     expect(mutationMockMap.get(fnKey(api.presence.leaveSession))?.mock.calls.length ?? 0).toBe(0)
+    expect(mutationMockMap.get(fnKey(api.viewerAcks.upsertViewerState))?.mock.calls.length ?? 0).toBe(0)
     expect(mutationMockMap.get(fnKey(api.viewerAcks.removeViewerState))?.mock.calls.length ?? 0).toBe(0)
 
     unmount()
@@ -929,7 +935,7 @@ describe('PaintingEditorContext deduplication & single-lifecycle invariants', ()
     })
     expect(liveManagers()).toHaveLength(0)
     expect(mutationArgs(api.presence.leaveSession)).toHaveLength(1)
-    expect(mutationArgs(api.viewerAcks.removeViewerState)).toHaveLength(1)
+    expect(mutationArgs(api.viewerAcks.removeViewerState)).toHaveLength(0)
   })
 
   test('a transient return to loading (e.g. the guest-key claim re-running getSession) does not leave the session', () => {
@@ -996,9 +1002,7 @@ describe('PaintingEditorContext deduplication & single-lifecycle invariants', ()
     expect(mutationArgs(api.presence.leaveSession)).toEqual([
       expect.objectContaining({ sessionId }),
     ])
-    expect(mutationArgs(api.viewerAcks.removeViewerState)).toEqual([
-      expect.objectContaining({ sessionId, viewerId: userId }),
-    ])
+    expect(mutationArgs(api.viewerAcks.removeViewerState)).toHaveLength(0)
 
     unmount()
   })
@@ -1181,6 +1185,67 @@ describe('PaintingEditorContext deduplication & single-lifecycle invariants', ()
     // The live manager's own disconnect still works
     act(() => {
       second.options.onPeerDisconnected?.('peer_42')
+    })
+    expect(editor!.p2p.isConnected).toBe(false)
+
+    unmount()
+  })
+
+  test('disconnects and evicts cursors/strokes when a peer is removed from allowedPeerIds (presence)', () => {
+    seedAccessibleSession({ authenticated: true })
+    queryResponseMap.set(fnKey(api.presence.getSessionPresence), [
+      peerPresenceRow('peer_42'),
+      peerPresenceRow('peer_99', '#ff00aa'),
+    ])
+
+    let editor: PaintingEditorContextValue | null = null
+    function Harness({ tick }: { tick: number }) {
+      void tick
+      editor = usePaintingEditorController({ sessionId })
+      return null
+    }
+    const { rerender, unmount } = mountTree(React.createElement(Harness, { tick: 0 }))
+    const manager = liveManagers()[0]
+
+    act(() => {
+      manager.options.onPeerConnected?.('peer_42')
+      manager.options.onPeerConnected?.('peer_99')
+      manager.options.onPacketReceived?.('peer_42', { t: 'cu', x: 0.2, y: 0.3, drawing: true })
+      manager.options.onPacketReceived?.('peer_42', { t: 'pt', id: 's1234567', x: 0.2, y: 0.3, p: 0.5 })
+      manager.options.onPacketReceived?.('peer_99', { t: 'cu', x: 0.8, y: 0.8, drawing: false })
+    })
+    expect(editor!.p2p.liveStore.cursors.get().has('peer_42')).toBe(true)
+    expect(editor!.p2p.liveStore.strokes.get().has('peer_42:s1234567')).toBe(true)
+
+    // Revoke peer_42 -> presence no longer includes peer_42
+    queryResponseMap.set(fnKey(api.presence.getSessionPresence), [peerPresenceRow('peer_99', '#ff00aa')])
+    rerender(React.createElement(Harness, { tick: 1 }))
+
+    expect(manager.disconnectPeer).toHaveBeenCalledWith('peer_42')
+    expect(manager.disconnectPeer).not.toHaveBeenCalledWith('peer_99')
+    expect(editor!.p2p.liveStore.cursors.get().has('peer_42')).toBe(false)
+    expect(editor!.p2p.liveStore.strokes.get().has('peer_42:s1234567')).toBe(false)
+    expect(editor!.p2p.liveStore.cursors.get().has('peer_99')).toBe(true)
+
+    // Newly joined peer connecting before its first presence row is NOT prematurely disconnected
+    act(() => {
+      manager.options.onPeerConnected?.('peer_new')
+    })
+    queryResponseMap.set(fnKey(api.presence.getSessionPresence), [
+      peerPresenceRow('peer_99', '#ff00aa'),
+      peerPresenceRow('peer_other', '#00ffaa'),
+    ])
+    rerender(React.createElement(Harness, { tick: 2 }))
+    expect(manager.disconnectPeer).not.toHaveBeenCalledWith('peer_new')
+
+    // Evicting the remaining allowed peers updates isConnected when no connected peers remain
+    queryResponseMap.set(fnKey(api.presence.getSessionPresence), [])
+    rerender(React.createElement(Harness, { tick: 3 }))
+    expect(manager.disconnectPeer).toHaveBeenCalledWith('peer_99')
+    expect(editor!.p2p.isConnected).toBe(true) // peer_new still connected
+
+    act(() => {
+      manager.options.onPeerDisconnected?.('peer_new')
     })
     expect(editor!.p2p.isConnected).toBe(false)
 

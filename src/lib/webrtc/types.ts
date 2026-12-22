@@ -20,6 +20,10 @@ export interface PeerConnection {
   connection: RTCPeerConnection;
   dataChannel: RTCDataChannel | null;
   isConnected: boolean;
+  makingOffer?: boolean;
+  ignoreOffer?: boolean;
+  negotiationEpoch?: number;
+  pendingIceCandidates?: RTCIceCandidateInit[];
 }
 
 export interface P2PConfig {

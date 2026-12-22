@@ -132,6 +132,7 @@ export function buildEditorLayers({
         visible: paintLayer.visible,
         opacity: paintLayer.opacity,
         order: paintLayer.layerOrder,
+        createdAt: paintLayer.createdAt ?? paintLayer._creationTime,
       })
     })
   }
@@ -144,6 +145,7 @@ export function buildEditorLayers({
       visible: img.opacity > 0,
       opacity: img.opacity,
       order: img.layerOrder,
+      createdAt: img._creationTime,
       thumbnailUrl: img.url || undefined,
     })
   })
@@ -156,6 +158,7 @@ export function buildEditorLayers({
       visible: img.opacity > 0,
       opacity: img.opacity,
       order: img.layerOrder,
+      createdAt: img.createdAt ?? img._creationTime,
       thumbnailUrl: img.imageUrl,
     })
   })

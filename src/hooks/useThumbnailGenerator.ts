@@ -33,16 +33,21 @@ async function isAllWhiteThumbnail(dataUrl: string): Promise<boolean> {
     image.src = dataUrl
   })
 
+  const width = image.naturalWidth || image.width
+  const height = image.naturalHeight || image.height
+  if (width <= 0 || height <= 0) return true
+
   const canvas = document.createElement('canvas')
-  canvas.width = image.width
-  canvas.height = image.height
+  canvas.width = width
+  canvas.height = height
   const context = canvas.getContext('2d')
   if (!context) return false
 
-  context.drawImage(image, 0, 0)
-  const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data
-  for (let index = 0; index < pixels.length; index += 4) {
-    if (pixels[index] !== 255 || pixels[index + 1] !== 255 || pixels[index + 2] !== 255) {
+  context.drawImage(image, 0, 0, width, height)
+  const data = context.getImageData(0, 0, width, height).data
+  const pixels32 = new Uint32Array(data.buffer, data.byteOffset, data.byteLength >>> 2)
+  for (let i = 0; i < pixels32.length; i++) {
+    if (pixels32[i] !== 0xffffffff) {
       return false
     }
   }
@@ -100,8 +105,7 @@ export function useThumbnailGenerator({
 
       const targetSessionId = sessionId
       pendingSkipBlankRef.current = null
-      let task: Promise<void>
-      task = Promise.resolve().then(async () => {
+      const task: Promise<void> = Promise.resolve().then(async () => {
         let nextSkipBlank = skipBlank
 
         try {
@@ -110,7 +114,11 @@ export function useThumbnailGenerator({
               const capturedKey = contentKeyRef.current
               const capture = canvasRef.current?.captureContent('thumbnail')
               if (capture && capture.dataUrl !== lastThumbnailRef.current) {
-                const shouldSkip = nextSkipBlank && (await isAllWhiteThumbnail(capture.dataUrl))
+                const isBlank =
+                  capture.isBlank !== undefined
+                    ? capture.isBlank
+                    : await isAllWhiteThumbnail(capture.dataUrl)
+                const shouldSkip = nextSkipBlank && isBlank
                 if (!shouldSkip && activeSessionRef.current === targetSessionId) {
                   await updateThumbnail({
                     sessionId: targetSessionId,

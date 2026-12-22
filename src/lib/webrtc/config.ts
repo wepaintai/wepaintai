@@ -21,31 +21,38 @@ export const defaultConfig: P2PConfig = {
   turnCredential: undefined,
 };
 
-// Load config from environment if available
+// Load config from Vite environment variables if available
 export function loadConfig(): P2PConfig {
-  const config = { ...defaultConfig };
-  
-  // Load from environment variables if running in browser
-  if (typeof window !== 'undefined') {
-    const env = (window as any).__ENV__ || {};
-    
-    if (env.VITE_SFU_URL) {
-      config.sfuUrl = env.VITE_SFU_URL;
-    }
-    
-    if (env.VITE_TURN_URL) {
-      config.turnUrl = env.VITE_TURN_URL;
-      config.turnUsername = env.VITE_TURN_USERNAME;
-      config.turnCredential = env.VITE_TURN_CREDENTIAL;
-      
-      // Add TURN server to ICE servers
-      config.iceServers.push({
-        urls: env.VITE_TURN_URL,
-        username: config.turnUsername,
-        credential: config.turnCredential,
-      });
-    }
+  const config: P2PConfig = {
+    ...defaultConfig,
+    iceServers: defaultConfig.iceServers.map((server) => ({ ...server })),
+    dataChannelOptions: { ...defaultConfig.dataChannelOptions },
+  };
+
+  const env = import.meta.env as Record<string, string | boolean | undefined>;
+  const sfuUrl = typeof env.VITE_SFU_URL === 'string' ? env.VITE_SFU_URL : undefined;
+  const turnUrl = typeof env.VITE_TURN_URL === 'string' ? env.VITE_TURN_URL : undefined;
+  const turnUsername =
+    typeof env.VITE_TURN_USERNAME === 'string' ? env.VITE_TURN_USERNAME : undefined;
+  const turnCredential =
+    typeof env.VITE_TURN_CREDENTIAL === 'string' ? env.VITE_TURN_CREDENTIAL : undefined;
+
+  if (sfuUrl) {
+    config.sfuUrl = sfuUrl;
   }
-  
+
+  if (turnUrl) {
+    config.turnUrl = turnUrl;
+    config.turnUsername = turnUsername;
+    config.turnCredential = turnCredential;
+
+    // Add TURN server to ICE servers
+    config.iceServers.push({
+      urls: turnUrl,
+      username: turnUsername,
+      credential: turnCredential,
+    });
+  }
+
   return config;
 }

@@ -47,13 +47,18 @@ describe('reuseStableStrokes', () => {
 })
 
 describe('createStableStrokeReuser', () => {
-  it('carries instances between calls and resets on undefined', () => {
+  it('carries instances between calls and preserves identities across transient undefined gaps', () => {
     const reuse = createStableStrokeReuser<StableStrokeLike>()
     const a1 = reuse([stroke('a')])!
     const a2 = reuse([stroke('a')])!
     expect(a2[0]).toBe(a1[0])
     expect(reuse(undefined)).toBeUndefined()
     const a3 = reuse([stroke('a')])!
-    expect(a3[0]).not.toBe(a1[0])
+    expect(a3[0]).toBe(a1[0])
+    // Switching to another session replaces the cached map cleanly
+    const other = reuse([stroke('other')])!
+    expect(other[0]._id).toBe('other')
+    const a4 = reuse([stroke('a')])!
+    expect(a4[0]).not.toBe(a1[0])
   })
 })

@@ -9,7 +9,7 @@ interface LogEntry {
   timestamp: number;
   type: 'p2p' | 'convex';
   action: string;
-  details?: any;
+  details?: unknown;
 }
 
 const MAX_P2P_LOGS = 500;
@@ -31,14 +31,16 @@ class P2PLogger {
     console.log('Monitoring P2P vs Convex activity...');
     
     // Create global accessor
-    (window as any).__p2pLogger = this;
+    if (typeof window !== 'undefined') {
+      (window as Window & { __p2pLogger?: P2PLogger }).__p2pLogger = this;
+    }
   }
 
   disable() {
     this.enabled = false;
   }
 
-  logP2P(action: string, details?: any) {
+  logP2P(action: string, details?: unknown) {
     if (!this.enabled) return;
     
     const entry: LogEntry = {
@@ -52,7 +54,7 @@ class P2PLogger {
     console.log(`%c[P2P] ${action}`, 'color: green', details || '');
   }
 
-  logConvex(action: string, details?: any) {
+  logConvex(action: string, details?: unknown) {
     if (!this.enabled) return;
     
     const entry: LogEntry = {

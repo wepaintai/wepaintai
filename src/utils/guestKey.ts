@@ -4,20 +4,78 @@ export const GUEST_KEYS_STORAGE = 'wepaint_guest_keys_v1'
 // (cross-tab updates, localStorage.clear() in tests) automatically invalidate it.
 let cachedGuestKeysRaw: string | null | undefined = undefined
 let cachedGuestKeysMap: Record<string, string> = {}
+const guestKeyListeners = new Set<() => void>()
+
+function notifyGuestKeyChange() {
+  guestKeyListeners.forEach((listener) => listener())
+}
+
+export function subscribeGuestKeys(listener: () => void): () => void {
+  guestKeyListeners.add(listener)
+  const onStorage =
+    typeof window !== 'undefined' && typeof window.addEventListener === 'function'
+      ? (event: StorageEvent) => {
+          if (event.key === null || event.key === GUEST_KEYS_STORAGE) {
+            listener()
+          }
+        }
+      : null
+  if (onStorage) {
+    window.addEventListener('storage', onStorage)
+  }
+  return () => {
+    guestKeyListeners.delete(listener)
+    if (
+      onStorage &&
+      typeof window !== 'undefined' &&
+      typeof window.removeEventListener === 'function'
+    ) {
+      window.removeEventListener('storage', onStorage)
+    }
+  }
+}
+
+function parseStringMap(raw: string | null): Record<string, string> {
+  if (!raw) return {}
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {}
+    }
+    const result: Record<string, string> = {}
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === 'string' && v.length > 0) {
+        result[k] = v
+      }
+    }
+    return result
+  } catch {
+    return {}
+  }
+}
 
 function readGuestKeysMap(): Record<string, string> {
-  const raw = window.localStorage.getItem(GUEST_KEYS_STORAGE)
+  let raw: string | null
+  try {
+    raw = window.localStorage.getItem(GUEST_KEYS_STORAGE)
+  } catch {
+    return {}
+  }
   if (raw === cachedGuestKeysRaw) {
     return cachedGuestKeysMap
   }
-  const parsed: Record<string, string> = raw ? JSON.parse(raw) : {}
+  const parsed = parseStringMap(raw)
   cachedGuestKeysRaw = raw
   cachedGuestKeysMap = parsed
   return parsed
 }
 
 export function generateGuestKey(): string {
-  if (typeof window !== 'undefined' && 'crypto' in window && (window.crypto as any).getRandomValues) {
+  if (
+    typeof window !== 'undefined' &&
+    window.crypto &&
+    typeof window.crypto.getRandomValues === 'function'
+  ) {
     const arr = new Uint8Array(16)
     window.crypto.getRandomValues(arr)
     return Array.from(arr).map(b => b.toString(16).padStart(2, '0')).join('')
@@ -33,7 +91,10 @@ export function setGuestKey(sessionId: string, key: string) {
     window.localStorage.setItem(GUEST_KEYS_STORAGE, serialized)
     cachedGuestKeysRaw = serialized
     cachedGuestKeysMap = map
-  } catch {}
+  } catch {
+    // localStorage unavailable (e.g. private browsing / quota exceeded)
+  }
+  notifyGuestKeyChange()
 }
 
 export function getGuestKey(sessionId: string | null | undefined): string | null {
@@ -47,9 +108,11 @@ export function getGuestKey(sessionId: string | null | undefined): string | null
 
 export function removeGuestKey(sessionId: string) {
   if (typeof window === 'undefined') return
+  let removed = false
   try {
     const current = readGuestKeysMap()
     if (current[sessionId]) {
+      removed = true
       const next = { ...current }
       delete next[sessionId]
       const serialized = JSON.stringify(next)
@@ -57,7 +120,12 @@ export function removeGuestKey(sessionId: string) {
       cachedGuestKeysRaw = serialized
       cachedGuestKeysMap = next
     }
-  } catch {}
+  } catch {
+    // localStorage unavailable
+  }
+  if (removed) {
+    notifyGuestKeyChange()
+  }
 }
 
 // Secret collaboration edit capability tokens, stored per-tab in sessionStorage
@@ -84,7 +152,7 @@ export function setEditKey(sessionId: string, key: string) {
   if (typeof window !== 'undefined') {
     try {
       const raw = window.sessionStorage.getItem(EDIT_KEYS_STORAGE)
-      const map = raw ? JSON.parse(raw) : {}
+      const map = parseStringMap(raw)
       map[sessionId] = trimmed
       window.sessionStorage.setItem(EDIT_KEYS_STORAGE, JSON.stringify(map))
     } catch {
@@ -101,7 +169,7 @@ export function getEditKey(sessionId: string | null | undefined): string | null 
   if (typeof window === 'undefined') return null
   try {
     const raw = window.sessionStorage.getItem(EDIT_KEYS_STORAGE)
-    const map = raw ? JSON.parse(raw) : {}
+    const map = parseStringMap(raw)
     const stored = typeof map[sessionId] === 'string' && map[sessionId].length > 0 ? map[sessionId] : null
     if (stored) inMemoryEditKeys.set(sessionId, stored)
     return stored
@@ -117,7 +185,7 @@ export function removeEditKey(sessionId: string) {
   if (typeof window !== 'undefined') {
     try {
       const raw = window.sessionStorage.getItem(EDIT_KEYS_STORAGE)
-      const map = raw ? JSON.parse(raw) : {}
+      const map = parseStringMap(raw)
       if (map[sessionId]) {
         hadInStorage = true
         delete map[sessionId]
@@ -234,14 +302,18 @@ export function setCurrentGuestSession(sessionId: string) {
   if (typeof window === 'undefined') return
   try {
     window.localStorage.setItem(CURRENT_GUEST_SESSION_KEY, sessionId)
-  } catch {}
+  } catch {
+    // localStorage unavailable
+  }
 }
 
 export function clearCurrentGuestSession() {
   if (typeof window === 'undefined') return
   try {
     window.localStorage.removeItem(CURRENT_GUEST_SESSION_KEY)
-  } catch {}
+  } catch {
+    // localStorage unavailable
+  }
 }
 
 // Recent sessions this browser has opened as a guest, newest first. Gives
@@ -283,7 +355,9 @@ export function touchRecentGuestSession(sessionId: string, name?: string) {
     }
     const next = [entry, ...existing].slice(0, RECENT_GUEST_SESSIONS_MAX)
     window.localStorage.setItem(RECENT_GUEST_SESSIONS_STORAGE, JSON.stringify(next))
-  } catch {}
+  } catch {
+    // localStorage unavailable
+  }
 }
 
 export function removeRecentGuestSession(sessionId: string) {
@@ -291,7 +365,9 @@ export function removeRecentGuestSession(sessionId: string) {
   try {
     const next = getRecentGuestSessions().filter(e => e.sessionId !== sessionId)
     window.localStorage.setItem(RECENT_GUEST_SESSIONS_STORAGE, JSON.stringify(next))
-  } catch {}
+  } catch {
+    // localStorage unavailable
+  }
 }
 
 // Stable per-browser client id, used to identify guests in presence records
