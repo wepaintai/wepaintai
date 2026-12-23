@@ -1,14 +1,24 @@
 import { mutation, query, internalMutation } from "./_generated/server";
 import { v } from "convex/values";
-import { assertCanModifySession, canReadSession } from "./sessionAuth";
+import { assertCanModifySession, canReadSession, getSessionAccess } from "./sessionAuth";
+
+export const MAX_VIEWER_STATES_PER_SESSION = 100;
+
+function assertValidStrokeOrder(value: number): number {
+  if (!Number.isFinite(value) || !Number.isInteger(value) || value < 0) {
+    throw new Error("lastAckedStrokeOrder must be a non-negative integer");
+  }
+  return value;
+}
 
 /**
- * Upsert (update or insert) the acknowledged stroke order for a viewer in a session.
+ * Upsert (update or insert) the acknowledged stroke order for the authenticated
+ * viewer in a session. Caller identity is strictly bound to ctx.auth (user._id).
  */
 export const upsertViewerState = mutation({
   args: {
     sessionId: v.id("paintingSessions"),
-    viewerId: v.string(), // Client-generated viewer ID
+    viewerId: v.optional(v.string()), // Optional; canonical identity comes from ctx.auth
     lastAckedStrokeOrder: v.number(),
     guestKey: v.optional(v.string()),
     editKey: v.optional(v.string()),
@@ -19,26 +29,37 @@ export const upsertViewerState = mutation({
     if (!session) {
       throw new Error("Session not found");
     }
-    await assertCanModifySession(ctx, session, args.guestKey, { editKey: args.editKey });
+    const { user } = await assertCanModifySession(ctx, session, args.guestKey, {
+      editKey: args.editKey,
+    });
+    if (!user) {
+      throw new Error("Unauthorized");
+    }
+    const viewerId = String(user._id);
+    if (args.viewerId !== undefined && args.viewerId !== viewerId) {
+      throw new Error("Unauthorized");
+    }
+
+    const lastAckedStrokeOrder = assertValidStrokeOrder(args.lastAckedStrokeOrder);
 
     const existingState = await ctx.db
       .query("viewerStates")
       .withIndex("by_session_viewer", (q) =>
-        q.eq("sessionId", args.sessionId).eq("viewerId", args.viewerId)
+        q.eq("sessionId", args.sessionId).eq("viewerId", viewerId)
       )
       .first();
 
     if (existingState) {
-      if (args.lastAckedStrokeOrder > existingState.lastAckedStrokeOrder) {
+      if (lastAckedStrokeOrder > existingState.lastAckedStrokeOrder) {
         await ctx.db.patch(existingState._id, {
-          lastAckedStrokeOrder: args.lastAckedStrokeOrder,
+          lastAckedStrokeOrder,
         });
       }
     } else {
       await ctx.db.insert("viewerStates", {
         sessionId: args.sessionId,
-        viewerId: args.viewerId,
-        lastAckedStrokeOrder: args.lastAckedStrokeOrder,
+        viewerId,
+        lastAckedStrokeOrder,
       });
     }
     return null;
@@ -46,12 +67,12 @@ export const upsertViewerState = mutation({
 });
 
 /**
- * Get the last acknowledged stroke order for a viewer in a session.
+ * Get the last acknowledged stroke order for the authenticated viewer in a session.
  */
 export const getViewerState = query({
   args: {
     sessionId: v.id("paintingSessions"),
-    viewerId: v.string(), // Client-generated viewer ID
+    viewerId: v.optional(v.string()),
     guestKey: v.optional(v.string()),
     editKey: v.optional(v.string()),
   },
@@ -67,21 +88,25 @@ export const getViewerState = query({
   ),
   handler: async (ctx, args) => {
     const session = await ctx.db.get(args.sessionId);
-    if (!(await canReadSession(ctx, session, args.guestKey, args.editKey))) {
+    const access = await getSessionAccess(ctx, session, args.guestKey, args.editKey);
+    if (!access.canRead || !access.user) {
       return null;
     }
-    const state = await ctx.db
+    const viewerId = String(access.user._id);
+    if (args.viewerId !== undefined && args.viewerId !== viewerId) {
+      return null;
+    }
+    return await ctx.db
       .query("viewerStates")
       .withIndex("by_session_viewer", (q) =>
-        q.eq("sessionId", args.sessionId).eq("viewerId", args.viewerId)
+        q.eq("sessionId", args.sessionId).eq("viewerId", viewerId)
       )
       .first();
-    return state;
   },
 });
 
 /**
- * Get all viewer states for a session (for debugging or advanced sync).
+ * Get viewer states for a session (bounded to 100 rows).
  */
 export const getAllViewerStatesForSession = query({
   args: {
@@ -106,18 +131,17 @@ export const getAllViewerStatesForSession = query({
     return await ctx.db
       .query("viewerStates")
       .withIndex("by_session_viewer", (q) => q.eq("sessionId", args.sessionId))
-      // Consider adding .order("desc") by lastAckedStrokeOrder or _creationTime if useful
-      .collect();
+      .take(MAX_VIEWER_STATES_PER_SESSION);
   },
 });
 
 /**
- * Remove a viewer's state, e.g., when they leave a session.
+ * Remove the authenticated viewer's own state, e.g., when they leave a session.
  */
 export const removeViewerState = mutation({
   args: {
     sessionId: v.id("paintingSessions"),
-    viewerId: v.string(),
+    viewerId: v.optional(v.string()),
     guestKey: v.optional(v.string()),
     editKey: v.optional(v.string()),
   },
@@ -127,12 +151,21 @@ export const removeViewerState = mutation({
     if (!session) {
       throw new Error("Session not found");
     }
-    await assertCanModifySession(ctx, session, args.guestKey, { editKey: args.editKey });
+    const { user } = await assertCanModifySession(ctx, session, args.guestKey, {
+      editKey: args.editKey,
+    });
+    if (!user) {
+      throw new Error("Unauthorized");
+    }
+    const viewerId = String(user._id);
+    if (args.viewerId !== undefined && args.viewerId !== viewerId) {
+      throw new Error("Unauthorized");
+    }
 
     const existingState = await ctx.db
       .query("viewerStates")
       .withIndex("by_session_viewer", (q) =>
-        q.eq("sessionId", args.sessionId).eq("viewerId", args.viewerId)
+        q.eq("sessionId", args.sessionId).eq("viewerId", viewerId)
       )
       .first();
 

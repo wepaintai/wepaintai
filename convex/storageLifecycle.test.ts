@@ -12,6 +12,8 @@ import schema from './schema'
 import {
   ORPHAN_BLOB_TTL_MS,
   ORPHAN_SWEEP_BATCH_SIZE,
+  OUTPUT_SWEEP_BATCH_SIZE,
+  STALE_OPERATIONS_BATCH_SIZE,
   STALE_OPERATION_TIMEOUT_MS,
 } from './storageLifecycle'
 import { modules } from './test.setup'
@@ -30,7 +32,13 @@ function makePngBytes(): Uint8Array<ArrayBuffer> {
   return bytes
 }
 
-const VALID_BASE64_PNG = btoa('P'.repeat(160))
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = ''
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i])
+  return btoa(binary)
+}
+
+const VALID_BASE64_PNG = bytesToBase64(makePngBytes())
 
 beforeEach(() => {
   vi.stubEnv('REPLICATE_POLL_INTERVAL_MS', '5')
@@ -1014,7 +1022,7 @@ describe('AUD-010 AI action storage tracking and failure cleanup', { timeout: 12
         new Response(
           JSON.stringify({
             candidates: [
-              { content: { parts: [{ inlineData: { mimeType: 'image/png', data: btoa('PNGDATA12345') } }] } },
+              { content: { parts: [{ inlineData: { mimeType: 'image/png', data: VALID_BASE64_PNG } }] } },
             ],
           }),
           { status: 200 },
@@ -1107,7 +1115,16 @@ describe('AUD-010 stale operation sweep (cleanupStaleOperations)', { timeout: 12
       secondLayerId: 'l2',
       mergeMode: 'full',
     })
+    await t.run(async (ctx) => {
+      for (const id of [pendingGen, processingGen]) {
+        await ctx.db.patch(id as Id<'aiGenerations'>, { createdAt: staleAt })
+      }
+      await ctx.db.patch(pendingMerge as Id<'imageMerges'>, { createdAt: staleAt })
+    })
     const processingRemoval = await begin({ type: 'background-removal' })
+    await t.run(async (ctx) => {
+      await ctx.db.patch(processingRemoval as Id<'backgroundRemovals'>, { createdAt: staleAt })
+    })
     const freshGen = await begin({ type: 'ai-generation', prompt: 'fresh', provider: 'gemini' })
     expect((await t.run((ctx) => ctx.db.get(userId)))?.tokens).toBe(5)
 
@@ -1125,13 +1142,6 @@ describe('AUD-010 stale operation sweep (cleanupStaleOperations)', { timeout: 12
       operationType: 'background-removal',
       operationId: processingRemoval,
       replicateId: 'pred-y',
-    })
-    await t.run(async (ctx) => {
-      for (const id of [pendingGen, processingGen]) {
-        await ctx.db.patch(id as Id<'aiGenerations'>, { createdAt: staleAt })
-      }
-      await ctx.db.patch(pendingMerge as Id<'imageMerges'>, { createdAt: staleAt })
-      await ctx.db.patch(processingRemoval as Id<'backgroundRemovals'>, { createdAt: staleAt })
     })
 
     expect(await t.mutation(internal.aiOperations.cleanupStaleOperations, {})).toEqual({
@@ -1203,6 +1213,102 @@ describe('AUD-010 stale operation sweep (cleanupStaleOperations)', { timeout: 12
     expect(after.pendingGen?.status).toBe('failed')
     expect(after.lateBlob).toBeNull()
     expect(after.lateSnapshot).toBeNull()
+  })
+
+  test('shares a bounded total budget across tables and isolates corrupted user balances', async () => {
+    vi.useFakeTimers()
+    try {
+      const { t, userId, sessionId, asUser } = await seedActionUser(50)
+      const staleAt = Date.now() - STALE_OPERATION_TIMEOUT_MS - 60_000
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+
+      // 1. Seed a second user with a corrupted negative balance + stale pending op + snapshot
+      const poisoned = await t.run(async (ctx) => {
+        const badUserId = await ctx.db.insert('users', {
+          authId: 'bad-balance-user',
+          email: 'bad@example.com',
+          tokens: -5,
+          lifetimeTokensUsed: 1,
+        })
+        const snapId = await ctx.storage.store(new Blob(['poison-snap']))
+        const badGenId = await ctx.db.insert('aiGenerations', {
+          sessionId,
+          userId: 'bad-balance-user',
+          prompt: 'poison',
+          status: 'pending',
+          provider: 'replicate',
+          canvasSnapshotId: snapId,
+          createdAt: staleAt - 10_000,
+        })
+        await ctx.db.insert('tokenTransactions', {
+          userId: badUserId,
+          operationKey: `ai-generation:${badGenId}`,
+          type: 'usage',
+          amount: -1,
+          balance: 0,
+          description: 'AI image generation',
+          metadata: { aiGenerationId: badGenId },
+          createdAt: staleAt - 10_000,
+        })
+        return { badGenId, snapId }
+      })
+
+      // 2. Seed a healthy stale pending op (through real debit) plus extra stale rows across tables
+      const healthyRes = await asUser.mutation(internal.aiOperations.beginOperation, {
+        sessionId,
+        operation: { type: 'ai-generation', prompt: 'healthy', provider: 'replicate' },
+      })
+      if (healthyRes.status !== 'ok') throw new Error(healthyRes.status)
+      await t.run(async (ctx) => {
+        await ctx.db.patch(healthyRes.operationId as Id<'aiGenerations'>, { createdAt: staleAt })
+        // Add 20 more stale generations and 20 stale merges so total > STALE_OPERATIONS_BATCH_SIZE (30)
+        for (let i = 0; i < 20; i++) {
+          await ctx.db.insert('aiGenerations', {
+            sessionId,
+            status: 'processing',
+            provider: 'replicate',
+            createdAt: staleAt + i,
+          })
+          await ctx.db.insert('imageMerges', {
+            sessionId,
+            firstLayerId: 'l1',
+            secondLayerId: 'l2',
+            mergeMode: 'full',
+            status: 'processing',
+            createdAt: staleAt + i,
+          })
+        }
+      })
+
+      const firstRun = await t.mutation(internal.aiOperations.cleanupStaleOperations, {})
+      expect(firstRun.refunded + firstRun.billed).toBe(STALE_OPERATIONS_BATCH_SIZE)
+      expect(firstRun.refunded).toBe(1) // healthy pending op refunded despite poison pill
+      expect(errorSpy).toHaveBeenCalled()
+
+      // Poison pill was marked terminal and its snapshot released; healthy user got refunded
+      const midState = await t.run(async (ctx) => ({
+        badRow: await ctx.db.get(poisoned.badGenId),
+        badSnap: await ctx.storage.get(poisoned.snapId),
+        healthyUser: await ctx.db.get(userId),
+      }))
+      expect(midState.badRow?.status).toBe('failed_billed')
+      expect(midState.badSnap).toBeNull()
+      expect(midState.healthyUser?.tokens).toBe(50)
+
+      // Scheduled continuation drains the remaining stale rows across tables
+      await t.finishAllScheduledFunctions(vi.runAllTimers)
+      const remainingActive = await t.run(async (ctx) => [
+        ...(await ctx.db.query('aiGenerations').collect()).filter(
+          (r) => r.status === 'pending' || r.status === 'processing',
+        ),
+        ...(await ctx.db.query('imageMerges').collect()).filter(
+          (r) => r.status === 'pending' || r.status === 'processing',
+        ),
+      ])
+      expect(remainingActive).toHaveLength(0)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
 
@@ -1512,6 +1618,111 @@ describe('AUD-010 orphaned storage sweep (sweepOrphanedStorage)', { timeout: 120
         deleted: ORPHAN_SWEEP_BATCH_SIZE,
         done: false,
       })
+      await t.finishAllScheduledFunctions(vi.runAllTimers)
+      expect(await blobCount(t)).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  test('does not skip same-millisecond orphan blobs across pagination batch boundaries', async () => {
+    vi.useFakeTimers()
+    try {
+      const t = createTestBackend()
+      const keptCount = ORPHAN_SWEEP_BATCH_SIZE + 2
+      const orphanCount = 5
+      const { keptIds, orphanIds } = await t.run(async (ctx) => {
+        const sessionId = await ctx.db.insert('paintingSessions', {
+          isPublic: false,
+          canvasWidth: 800,
+          canvasHeight: 600,
+          strokeCounter: 0,
+        })
+        const keptIds: Id<'_storage'>[] = []
+        const orphanIds: Id<'_storage'>[] = []
+        // All blobs created under fake timers share the exact same _creationTime
+        for (let i = 0; i < keptCount; i++) {
+          const storageId = await ctx.storage.store(new Blob([`kept-${i}`]))
+          keptIds.push(storageId)
+          await ctx.db.insert('uploadedImages', {
+            sessionId,
+            storageId,
+            filename: `kept-${i}.png`,
+            mimeType: 'image/png',
+            width: 1,
+            height: 1,
+            x: 0,
+            y: 0,
+            scale: 1,
+            rotation: 0,
+            opacity: 1,
+            layerOrder: i,
+          })
+        }
+        for (let i = 0; i < orphanCount; i++) {
+          orphanIds.push(await ctx.storage.store(new Blob([`same-ms-orphan-${i}`])))
+        }
+        return { keptIds, orphanIds }
+      })
+
+      vi.setSystemTime(Date.now() + ORPHAN_BLOB_TTL_MS + 60_000)
+      const firstPage = await t.mutation(internal.storageLifecycle.sweepOrphanedStorage, {})
+      expect(firstPage).toEqual({
+        scanned: ORPHAN_SWEEP_BATCH_SIZE,
+        deleted: 0,
+        done: false,
+      })
+      await t.finishAllScheduledFunctions(vi.runAllTimers)
+
+      for (const id of keptIds) expect(await blobExists(t, id)).toBe(true)
+      for (const id of orphanIds) expect(await blobExists(t, id)).toBe(false)
+      expect(await blobCount(t)).toBe(keptCount)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  test('expireUnplacedOutputs enforces a shared total budget across tables and drains via reschedule', async () => {
+    vi.useFakeTimers()
+    try {
+      const t = createTestBackend()
+      const past = Date.now() - 1_000
+      const perTable = Math.ceil(OUTPUT_SWEEP_BATCH_SIZE / 2) + 5
+      await t.run(async (ctx) => {
+        const sessionId = await ctx.db.insert('paintingSessions', {
+          isPublic: false,
+          canvasWidth: 800,
+          canvasHeight: 600,
+          strokeCounter: 0,
+        })
+        for (let i = 0; i < perTable; i++) {
+          const genBlob = await ctx.storage.store(new Blob([`exp-gen-${i}`]))
+          await ctx.db.insert('aiGenerations', {
+            sessionId,
+            status: 'completed',
+            provider: 'replicate',
+            generatedImageId: genBlob,
+            outputExpiresAt: past,
+            createdAt: past,
+          })
+          const mergeBlob = await ctx.storage.store(new Blob([`exp-merge-${i}`]))
+          await ctx.db.insert('imageMerges', {
+            sessionId,
+            firstLayerId: 'l1',
+            secondLayerId: 'l2',
+            mergeMode: 'full',
+            status: 'completed',
+            mergedImageStorageId: mergeBlob,
+            outputExpiresAt: past,
+            createdAt: past,
+          })
+        }
+      })
+
+      const first = await t.mutation(internal.storageLifecycle.expireUnplacedOutputs, {})
+      expect(first).toEqual({ expired: OUTPUT_SWEEP_BATCH_SIZE })
+      expect(await blobCount(t)).toBe(perTable * 2 - OUTPUT_SWEEP_BATCH_SIZE)
+
       await t.finishAllScheduledFunctions(vi.runAllTimers)
       expect(await blobCount(t)).toBe(0)
     } finally {

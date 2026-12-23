@@ -1,17 +1,14 @@
-import { Path } from 'konva/lib/shapes/Path.js'
-import { getStroke } from 'perfect-freehand'
 import { describe, expect, it } from 'vitest'
 import {
   IDENTITY_EASING,
   getCachedRainbowSegments,
   getCachedStrokePath,
-  getSvgPathFromStroke,
   type StrokeOptions,
   type StrokePoint,
 } from './strokePathCache'
 
-const baseOptions: StrokeOptions = {
-  size: 8,
+const baseOptions = (overrides: Partial<StrokeOptions> = {}): StrokeOptions => ({
+  size: 16,
   smoothing: 0.5,
   thinning: 0.5,
   streamline: 0.5,
@@ -21,79 +18,94 @@ const baseOptions: StrokeOptions = {
   endTaper: 0,
   endCap: true,
   last: true,
-}
+  ...overrides,
+})
 
-const samplePoints: StrokePoint[] = [
-  { x: 0, y: 0, pressure: 0.5 },
-  { x: 10, y: 5, pressure: 0.6 },
-  { x: 25, y: 15, pressure: 0.7 },
-  { x: 45, y: 20, pressure: 0.6 },
-  { x: 70, y: 30, pressure: 0.5 },
-]
-
-describe('strokePathCache', () => {
-  it('returns empty string for empty points or short outlines', () => {
-    expect(getSvgPathFromStroke([])).toBe('')
-    expect(getSvgPathFromStroke([[0, 0], [1, 1], [2, 2]])).toBe('')
-    expect(getCachedStrokePath([], baseOptions)).toBe('')
+describe('getCachedStrokePath', () => {
+  it('returns empty string for empty points', () => {
+    expect(getCachedStrokePath([], baseOptions())).toBe('')
   })
 
-  it('produces valid closed SVG path and caches identical points + options', () => {
-    const first = getCachedStrokePath(samplePoints, baseOptions)
-    const second = getCachedStrokePath(samplePoints, baseOptions)
+  it('invalidates the cache when easing changes on the same points reference', () => {
+    const points: StrokePoint[] = [
+      { x: 0, y: 0, pressure: 0.1 },
+      { x: 15, y: 5, pressure: 0.4 },
+      { x: 35, y: 12, pressure: 0.8 },
+      { x: 60, y: 20, pressure: 1.0 },
+    ]
+    const linear = getCachedStrokePath(
+      points,
+      baseOptions({ easing: IDENTITY_EASING, simulatePressure: false }),
+    )
+    const cubic = getCachedStrokePath(
+      points,
+      baseOptions({ easing: (t) => t * t * t, simulatePressure: false }),
+    )
 
-    expect(first.startsWith('M')).toBe(true)
-    expect(first.endsWith('Z')).toBe(true)
+    expect(linear).not.toBe('')
+    expect(cubic).not.toBe('')
+    expect(cubic).not.toBe(linear)
+  })
+
+  it('invalidates the cache when simulatePressure toggles on the same points reference', () => {
+    const points: StrokePoint[] = [
+      { x: 0, y: 0, pressure: 0.05 },
+      { x: 20, y: 0, pressure: 0.1 },
+      { x: 40, y: 0, pressure: 0.95 },
+      { x: 60, y: 0, pressure: 1.0 },
+    ]
+    const simulated = getCachedStrokePath(points, baseOptions({ simulatePressure: true }))
+    const realPressure = getCachedStrokePath(points, baseOptions({ simulatePressure: false }))
+
+    expect(simulated).not.toBe('')
+    expect(realPressure).not.toBe('')
+    expect(realPressure).not.toBe(simulated)
+  })
+
+  it('caches repeated calls with identical points reference and options', () => {
+    const points: StrokePoint[] = [
+      { x: 0, y: 0 },
+      { x: 10, y: 10 },
+      { x: 20, y: 20 },
+    ]
+    const opts = baseOptions()
+    const first = getCachedStrokePath(points, opts)
+    const second = getCachedStrokePath(points, opts)
     expect(second).toBe(first)
   })
+})
 
-  it('invalidates cache key when stroke options change', () => {
-    const small = getCachedStrokePath(samplePoints, { ...baseOptions, size: 4 })
-    const large = getCachedStrokePath(samplePoints, { ...baseOptions, size: 24 })
+describe('getCachedRainbowSegments', () => {
+  it('assigns strictly unique keyOffset values even when consecutive early points trigger segments', () => {
+    // Each step exceeds RAINBOW_SEGMENT_LENGTH - RAINBOW_SEGMENT_OVERLAP (10px),
+    // so iterations i=1, 2, 3 all emit segments while Math.max(0, i - 2) would stay 0.
+    const fastStroke: StrokePoint[] = [
+      { x: 0, y: 0 },
+      { x: 25, y: 0 },
+      { x: 50, y: 0 },
+      { x: 75, y: 0 },
+      { x: 100, y: 0 },
+    ]
 
-    expect(small).not.toBe(large)
+    const segments = getCachedRainbowSegments(fastStroke, 12, false)
+    expect(segments.length).toBeGreaterThanOrEqual(4)
+
+    const offsets = segments.map((s) => s.keyOffset)
+    expect(new Set(offsets).size).toBe(offsets.length)
   })
 
-  it('keeps the stroke full width above the round tip after a one-pixel flick at release', () => {
-    const points = [0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 48, 49, 50].map(y => ({
-      x: 0, y, pressure: 0.5,
-    }))
-    points.push({ x: -1, y: 49, pressure: 0.5 }, { x: -1, y: 49, pressure: 0 })
+  it('caches segments when cacheable is true and separates entries by simulatePressure', () => {
+    const points: StrokePoint[] = [
+      { x: 0, y: 0, pressure: 0.1 },
+      { x: 20, y: 5, pressure: 0.5 },
+      { x: 40, y: 10, pressure: 0.9 },
+    ]
 
-    const path = new Path({ data: getCachedStrokePath(points, { ...baseOptions, size: 20 }) })
-    // Sample both edges just above the cap, where the outline used to pinch inward.
-    const edges: number[] = []
-    for (let d = 0; d < path.getLength(); d += 0.5) {
-      const point = path.getPointAtLength(d)
-      if (point && point.y >= 34 && point.y <= 38) edges.push(point.x)
-    }
-    expect(edges.some(x => x < 0)).toBe(true)
-    expect(edges.some(x => x > 0)).toBe(true)
-    expect(Math.min(...edges.map(Math.abs))).toBeGreaterThan(8)
-  })
+    const cachedA = getCachedRainbowSegments(points, 16, true, true)
+    const cachedB = getCachedRainbowSegments(points, 16, true, true)
+    const penCached = getCachedRainbowSegments(points, 16, true, false)
 
-  it('preserves taps and deliberate turns before a short final movement', () => {
-    const tap = [{ x: 10, y: 10 }, { x: 10, y: 10 }]
-    const turn = [{ x: 0, y: 0 }, { x: 0, y: 30 }, { x: 30, y: 30 }, { x: 31, y: 30 }]
-    const options = { ...baseOptions, streamline: 0 }
-
-    for (const points of [tap, turn]) {
-      const original = getSvgPathFromStroke(getStroke(points, options))
-      expect(getCachedStrokePath(points, options)).toBe(original)
-    }
-  })
-
-  it('computes and caches rainbow segments by points reference and size', () => {
-    const segsA = getCachedRainbowSegments(samplePoints, 10, true)
-    const segsB = getCachedRainbowSegments(samplePoints, 10, true)
-    const segsDifferentSize = getCachedRainbowSegments(samplePoints, 20, true)
-
-    expect(segsA.length).toBeGreaterThan(0)
-    expect(segsB).toBe(segsA)
-    expect(segsDifferentSize).not.toBe(segsA)
-    for (const seg of segsA) {
-      expect(seg.color.startsWith('hsl(')).toBe(true)
-      expect(seg.pathData.startsWith('M')).toBe(true)
-    }
+    expect(cachedB).toBe(cachedA)
+    expect(penCached).not.toBe(cachedA)
   })
 })

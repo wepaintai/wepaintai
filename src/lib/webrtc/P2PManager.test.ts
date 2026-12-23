@@ -76,13 +76,14 @@ describe('P2PManager lifecycle safety', () => {
 // Minimal fake data channel / peer wiring for exercising P2PManager's
 // per-channel handlers without WebRTC.
 interface FakeChannel {
+  binaryType?: string
   readyState: 'open' | 'closed'
   send: ReturnType<typeof vi.fn>
   close: () => void
-  onopen?: () => void
-  onclose?: () => void
-  onmessage?: (event: { data: unknown }) => void
-  onerror?: (error: unknown) => void
+  onopen?: (() => void) | null
+  onclose?: (() => void) | null
+  onmessage?: ((event: { data: unknown }) => void) | null
+  onerror?: ((error: unknown) => void) | null
 }
 
 function makeManager(overrides: Partial<ConstructorParameters<typeof P2PManager>[0]> = {}) {
@@ -285,5 +286,290 @@ describe('P2PManager signal retry (watchQuery mode)', () => {
     expect(errorSpy).toHaveBeenCalledWith('Signal subscription error:', expect.any(Error))
     errorSpy.mockRestore()
     await manager.destroy()
+  })
+
+  test('caps deleteSignals retries with exponential backoff', async () => {
+    const signals = [{ id: 'sig_cap', fromPeerId: 'peer', type: 'answer' as const, data: {} }]
+    const watch = {
+      localQueryResult: vi.fn(() => signals),
+      onUpdate: vi.fn(() => () => {}),
+    }
+    const mutation = vi.fn(async (_fn: unknown, args: Record<string, unknown>) => {
+      if ('signalIds' in args) {
+        throw new Error('persistent delete failure')
+      }
+      return { peers: [], mode: 'mesh' as const }
+    })
+    const convexClient = {
+      mutation,
+      query: vi.fn(async () => []),
+      watchQuery: vi.fn(() => watch),
+    } as unknown as ConvexReactClient
+    const manager = new P2PManager({
+      sessionId: 'session_cap' as Id<'paintingSessions'>,
+      peerId: 'me',
+      convexClient,
+    })
+    const handleSignal = vi.fn(async () => {})
+    ;(manager as unknown as { handleSignal: typeof handleSignal }).handleSignal = handleSignal
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+
+    await manager.init()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(deleteCalls(mutation)).toHaveLength(1)
+
+    // Backoff schedule: 1s, 2s, 4s, 8s -> 5 total attempts, then stops
+    await vi.advanceTimersByTimeAsync(999)
+    expect(deleteCalls(mutation)).toHaveLength(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(deleteCalls(mutation)).toHaveLength(2)
+
+    await vi.advanceTimersByTimeAsync(1999)
+    expect(deleteCalls(mutation)).toHaveLength(2)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(deleteCalls(mutation)).toHaveLength(3)
+
+    await vi.advanceTimersByTimeAsync(4000)
+    expect(deleteCalls(mutation)).toHaveLength(4)
+
+    await vi.advanceTimersByTimeAsync(8000)
+    expect(deleteCalls(mutation)).toHaveLength(5)
+
+    // No further retries after hitting cap
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(deleteCalls(mutation)).toHaveLength(5)
+    expect(handleSignal).toHaveBeenCalledTimes(1)
+
+    errorSpy.mockRestore()
+    await manager.destroy()
+  })
+})
+
+describe('P2PManager hardening: binaryType, disconnectPeer, Perfect Negotiation & ICE buffering', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  test('sets channel.binaryType to arraybuffer and guards connectedPeers on disconnect/close', async () => {
+    const onPeerDisconnected = vi.fn()
+    const manager = makeManager({ onPeerDisconnected })
+    const channel = attachPeer(manager, 'peer_a')
+
+    expect(channel.binaryType).toBe('arraybuffer')
+    expect(manager.getMetrics().connectedPeers).toBe(1)
+
+    // Closing an already-unconnected channel never decrements below zero
+    manager.disconnectPeer('peer_a')
+    expect(manager.getMetrics().connectedPeers).toBe(0)
+    expect(onPeerDisconnected).toHaveBeenCalledTimes(1)
+    expect(onPeerDisconnected).toHaveBeenCalledWith('peer_a')
+
+    // Second disconnect is a no-op
+    manager.disconnectPeer('peer_a')
+    expect(manager.getMetrics().connectedPeers).toBe(0)
+    expect(onPeerDisconnected).toHaveBeenCalledTimes(1)
+
+    await manager.destroy()
+  })
+
+  test('buffers early ICE candidates until remoteDescription is set and resolves glare via Perfect Negotiation', async () => {
+    class FakeRTCPeerConnection {
+      signalingState: RTCSignalingState = 'stable'
+      connectionState: RTCPeerConnectionState = 'new'
+      iceConnectionState: RTCIceConnectionState = 'new'
+      remoteDescription: RTCSessionDescriptionInit | null = null
+      localDescription: RTCSessionDescriptionInit | null = null
+      onicecandidate: ((e: { candidate: RTCIceCandidate | null }) => void) | null = null
+      ondatachannel: ((e: { channel: FakeChannel }) => void) | null = null
+      onconnectionstatechange: (() => void) | null = null
+      oniceconnectionstatechange: (() => void) | null = null
+      addedCandidates: unknown[] = []
+      setLocalCalls: unknown[] = []
+
+      createDataChannel = vi.fn(() => ({
+        readyState: 'open' as const,
+        send: vi.fn(),
+        close: vi.fn(),
+      }))
+      createOffer = vi.fn(async () => ({ type: 'offer' as const, sdp: 'v=0-offer' }))
+      createAnswer = vi.fn(async () => ({ type: 'answer' as const, sdp: 'v=0-answer' }))
+      setLocalDescription = vi.fn(async (desc: RTCSessionDescriptionInit) => {
+        this.setLocalCalls.push(desc)
+        if (desc.type === 'rollback') {
+          this.signalingState = 'stable'
+          this.localDescription = null
+        } else if (desc.type === 'offer') {
+          this.signalingState = 'have-local-offer'
+          this.localDescription = desc
+        } else {
+          this.signalingState = 'stable'
+          this.localDescription = desc
+        }
+      })
+      setRemoteDescription = vi.fn(async (desc: RTCSessionDescriptionInit) => {
+        this.remoteDescription = desc
+        if (desc.type === 'offer') {
+          this.signalingState = 'have-remote-offer'
+        } else {
+          this.signalingState = 'stable'
+        }
+      })
+      addIceCandidate = vi.fn(async (c: unknown) => {
+        this.addedCandidates.push(c)
+      })
+      close = vi.fn()
+    }
+
+    const createdPCs: FakeRTCPeerConnection[] = []
+    let nextCreateOffer: (() => Promise<{ type: 'offer'; sdp: string }>) | null = null
+    vi.stubGlobal(
+      'RTCPeerConnection',
+      class extends FakeRTCPeerConnection {
+        constructor() {
+          super()
+          if (nextCreateOffer) {
+            this.createOffer = vi.fn(nextCreateOffer)
+            nextCreateOffer = null
+          }
+          createdPCs.push(this)
+        }
+      },
+    )
+
+    // Polite peer ('peer_a' < 'peer_z'): buffers early ICE, rolls back glare offer, flushes ICE
+    const sentSignals: Array<Record<string, unknown>> = []
+    const mutation = vi.fn(async (_fn: unknown, args: Record<string, unknown>) => {
+      if ('toPeerId' in args) sentSignals.push(args)
+      return { peers: [], mode: 'mesh' as const }
+    })
+    const convexClient = {
+      mutation,
+      query: vi.fn(async () => []),
+    } as unknown as ConvexReactClient
+
+    const politeManager = new P2PManager({
+      sessionId: 'session_pn' as Id<'paintingSessions'>,
+      peerId: 'peer_a',
+      convexClient,
+    })
+
+    const internals = politeManager as unknown as {
+      handleSignal: (s: {
+        id: Id<'webrtcSignals'>
+        fromPeerId: string
+        type: 'offer' | 'answer' | 'ice-candidate'
+        data: unknown
+      }) => Promise<void>
+      connectToPeer: (id: string) => Promise<void>
+      peers: Map<string, { connection: FakeRTCPeerConnection }>
+    }
+
+    // Early ICE candidate arrives BEFORE offer / PC creation
+    await internals.handleSignal({
+      id: 'sig_ice_1' as Id<'webrtcSignals'>,
+      fromPeerId: 'peer_z',
+      type: 'ice-candidate',
+      data: { candidate: 'candidate:early-1', sdpMid: '0', sdpMLineIndex: 0 },
+    })
+    expect(createdPCs).toHaveLength(0)
+
+    // Polite peer starts an outgoing offer -> enters have-local-offer
+    await internals.connectToPeer('peer_z')
+    expect(createdPCs).toHaveLength(1)
+    const pc = createdPCs[0]
+    expect(pc.signalingState).toBe('have-local-offer')
+    expect(pc.addedCandidates).toHaveLength(0)
+
+    // Glare: impolite peer_z sends an offer simultaneously -> polite peer_a rolls back & answers
+    await internals.handleSignal({
+      id: 'sig_offer_z' as Id<'webrtcSignals'>,
+      fromPeerId: 'peer_z',
+      type: 'offer',
+      data: { type: 'offer', sdp: 'v=0-remote-offer' },
+    })
+
+    expect(pc.setLocalCalls).toContainEqual({ type: 'rollback' })
+    expect(pc.remoteDescription).toEqual({ type: 'offer', sdp: 'v=0-remote-offer' })
+    expect(pc.addedCandidates).toHaveLength(1)
+    expect(sentSignals.some((s) => s.type === 'answer' && s.toPeerId === 'peer_z')).toBe(true)
+
+    // Connection failure evicts peer so a subsequent reconnect can create a fresh PC
+    pc.connectionState = 'failed'
+    pc.onconnectionstatechange?.()
+    expect(internals.peers.has('peer_z')).toBe(false)
+
+    // Impolite peer ('peer_z' > 'peer_a') ignores colliding offer instead of rolling back
+    const impoliteManager = new P2PManager({
+      sessionId: 'session_pn2' as Id<'paintingSessions'>,
+      peerId: 'peer_z',
+      convexClient,
+    })
+    const impoliteInternals = impoliteManager as unknown as typeof internals
+    await impoliteInternals.connectToPeer('peer_a')
+    const impolitePc = createdPCs[1]
+    await impoliteInternals.handleSignal({
+      id: 'sig_offer_a' as Id<'webrtcSignals'>,
+      fromPeerId: 'peer_a',
+      type: 'offer',
+      data: { type: 'offer', sdp: 'v=0-colliding-offer' },
+    })
+    expect(impolitePc.setLocalCalls).not.toContainEqual({ type: 'rollback' })
+    expect(impolitePc.remoteDescription).toBeNull()
+
+    // While ignoring the colliding offer, stray ICE candidates for that offer are dropped
+    await impoliteInternals.handleSignal({
+      id: 'sig_ice_ignored' as Id<'webrtcSignals'>,
+      fromPeerId: 'peer_a',
+      type: 'ice-candidate',
+      data: { candidate: 'candidate:ignored-glare', sdpMid: '0', sdpMLineIndex: 0 },
+    })
+    expect(impolitePc.addedCandidates).toHaveLength(0)
+
+    // Once the polite peer rolls back and answers our offer, ignoreOffer clears and ICE candidates flow
+    await impoliteInternals.handleSignal({
+      id: 'sig_answer_a' as Id<'webrtcSignals'>,
+      fromPeerId: 'peer_a',
+      type: 'answer',
+      data: { type: 'answer', sdp: 'v=0-polite-answer' },
+    })
+    expect(impolitePc.remoteDescription).toEqual({ type: 'answer', sdp: 'v=0-polite-answer' })
+
+    await impoliteInternals.handleSignal({
+      id: 'sig_ice_after_answer' as Id<'webrtcSignals'>,
+      fromPeerId: 'peer_a',
+      type: 'ice-candidate',
+      data: { candidate: 'candidate:post-answer', sdpMid: '0', sdpMLineIndex: 0 },
+    })
+    expect(impolitePc.addedCandidates).toHaveLength(1)
+
+    // Glare arriving WHILE polite peer's createOffer() is suspended does not send a stale offer
+    let resolveDelayedOffer!: (desc: { type: 'offer'; sdp: string }) => void
+    const delayedOfferPromise = new Promise<{ type: 'offer'; sdp: string }>((resolve) => {
+      resolveDelayedOffer = resolve
+    })
+    const glareManager = new P2PManager({
+      sessionId: 'session_glare_race' as Id<'paintingSessions'>,
+      peerId: 'peer_a',
+      convexClient,
+    })
+    const glareInternals = glareManager as unknown as typeof internals
+    const prevSentCount = sentSignals.length
+    nextCreateOffer = () => delayedOfferPromise
+    const connectPromise = glareInternals.connectToPeer('peer_z')
+    await glareInternals.handleSignal({
+      id: 'sig_glare_during_create' as Id<'webrtcSignals'>,
+      fromPeerId: 'peer_z',
+      type: 'offer',
+      data: { type: 'offer', sdp: 'v=0-remote-wins' },
+    })
+    resolveDelayedOffer({ type: 'offer', sdp: 'v=0-stale-local-offer' })
+    await connectPromise
+    const raceSignals = sentSignals.slice(prevSentCount)
+    expect(raceSignals.some((s) => s.type === 'answer')).toBe(true)
+    expect(raceSignals.some((s) => s.type === 'offer')).toBe(false)
+
+    await glareManager.destroy()
+    await politeManager.destroy()
+    await impoliteManager.destroy()
   })
 })

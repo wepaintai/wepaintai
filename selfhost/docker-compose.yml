@@ -20,19 +20,23 @@ services:
       - data:/convex/data
     environment:
       - INSTANCE_NAME=${INSTANCE_NAME:-wepaintai}
-      - INSTANCE_SECRET
+      - INSTANCE_SECRET=${INSTANCE_SECRET:?INSTANCE_SECRET is required}
       # Public URLs the backend advertises to clients. Must match the
       # Cloudflare Tunnel hostnames once the tunnel is up.
       - CONVEX_CLOUD_ORIGIN=${CONVEX_CLOUD_ORIGIN:-http://127.0.0.1:3210}
       - CONVEX_SITE_ORIGIN=${CONVEX_SITE_ORIGIN:-http://127.0.0.1:3211}
       - DO_NOT_REQUIRE_SSL=${DO_NOT_REQUIRE_SSL:-true} # TLS terminates at Cloudflare
-      - DISABLE_BEACON=${DISABLE_BEACON:-false}
+      - DISABLE_BEACON=${DISABLE_BEACON:-true}
       - DOCUMENT_RETENTION_DELAY=${DOCUMENT_RETENTION_DELAY:-172800}
       - RUST_LOG=${RUST_LOG:-info}
+    mem_limit: ${CONVEX_BACKEND_MEM_LIMIT:-2g}
+    cpus: ${CONVEX_BACKEND_CPUS:-2.0}
     healthcheck:
-      test: curl -f http://localhost:3210/version
-      interval: 5s
-      start_period: 10s
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3210/version"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 15s
     restart: unless-stopped
 
   dashboard:
@@ -46,6 +50,18 @@ services:
       - "${CONVEX_BIND_HOST:-127.0.0.1}:6791:6791"
     environment:
       - NEXT_PUBLIC_DEPLOYMENT_URL=${NEXT_PUBLIC_DEPLOYMENT_URL:-http://127.0.0.1:3210}
+    mem_limit: ${CONVEX_DASHBOARD_MEM_LIMIT:-512m}
+    cpus: ${CONVEX_DASHBOARD_CPUS:-1.0}
+    healthcheck:
+      test:
+        - "CMD"
+        - "node"
+        - "-e"
+        - "fetch('http://127.0.0.1:6791/').then((r)=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))"
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     depends_on:
       backend:
         condition: service_healthy

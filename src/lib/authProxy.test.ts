@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
+  BodyReadTimeoutError,
   BodyTooLargeError,
+  buildSafeCallbackURL,
   createAuthProxyHandler,
   hostsFromConfig,
   isTrustedForwardedHost,
@@ -44,11 +46,9 @@ describe('parseHost', () => {
 })
 
 describe('isTrustedForwardedHost', () => {
-  it('accepts the built-in public hosts and preview patterns', () => {
+  it('accepts the canonical public host and preview patterns', () => {
     for (const host of [
       'app.wepaint.ai',
-      'wepaint.ai',
-      'www.wepaint.ai',
       'APP.WEPAINT.AI',
       'preview-pr-101.wepaint.ai',
       'preview-auth-3.wepaint.ai',
@@ -58,8 +58,10 @@ describe('isTrustedForwardedHost', () => {
     }
   })
 
-  it('rejects look-alikes and unanchored matches', () => {
+  it('rejects apex/www redirect domains, look-alikes and unanchored matches', () => {
     for (const host of [
+      'wepaint.ai',
+      'www.wepaint.ai',
       'evil.com',
       'app.wepaint.ai.evil.com',
       'evilwepaint.ai',
@@ -160,6 +162,36 @@ describe('resolveForwardedOrigin', () => {
   })
 })
 
+describe('buildSafeCallbackURL', () => {
+  const origin = 'https://app.wepaint.ai'
+
+  it('returns an absolute same-origin URL and strips fragments and edit/error params', () => {
+    expect(buildSafeCallbackURL('/?session=abc#edit=secret', origin)).toBe(
+      'https://app.wepaint.ai/?session=abc',
+    )
+    expect(buildSafeCallbackURL('https://app.wepaint.ai/?session=abc&Edit=secret&error=access_denied', origin)).toBe(
+      'https://app.wepaint.ai/?session=abc',
+    )
+    expect(buildSafeCallbackURL(undefined, origin)).toBe('https://app.wepaint.ai/')
+  })
+
+  it('rejects off-origin URLs and auth loop paths', () => {
+    for (const bad of [
+      'https://evil.com/phish',
+      '//evil.com/phish',
+      '/\\evil.com/phish',
+      'javascript:alert(1)',
+      '/login',
+      '/login?redirect=/',
+      '/sign-up',
+      '/api/auth/sign-in/social',
+      '/API/AUTH',
+    ]) {
+      expect(buildSafeCallbackURL(bad, origin), bad).toBe('https://app.wepaint.ai/')
+    }
+  })
+})
+
 function streamOf(chunks: Uint8Array[], onCancel?: () => void, onPull?: () => void) {
   let index = 0
   return new ReadableStream<Uint8Array>({
@@ -167,6 +199,17 @@ function streamOf(chunks: Uint8Array[], onCancel?: () => void, onPull?: () => vo
       onPull?.()
       if (index < chunks.length) controller.enqueue(chunks[index++])
       else controller.close()
+    },
+    cancel() {
+      onCancel?.()
+    },
+  })
+}
+
+function stalledStream(onCancel?: () => void) {
+  return new ReadableStream<Uint8Array>({
+    start() {
+      // Intentionally never enqueues or closes — simulates a slow/stalled body
     },
     cancel() {
       onCancel?.()
@@ -228,13 +271,22 @@ describe('readBodyWithLimit', () => {
     })
     await expect(readBodyWithLimit(request, 8)).rejects.toBeInstanceOf(BodyTooLargeError)
   })
+
+  it('rejects with BodyReadTimeoutError when the stream stalls past timeoutMs', async () => {
+    const cancel = vi.fn()
+    const request = streamingRequest(stalledStream(cancel))
+    await expect(readBodyWithLimit(request, 1024, 25)).rejects.toBeInstanceOf(
+      BodyReadTimeoutError,
+    )
+    expect(cancel).toHaveBeenCalled()
+  })
 })
 
 describe('createAuthProxyHandler', () => {
   const okFetch = () =>
     vi.fn<typeof fetch>(async () => new Response('ok', { status: 200 }))
 
-  it('forwards to the Convex site with sanitized forwarding headers', async () => {
+  it('forwards to the Convex site with sanitized forwarding headers and stripped hop-by-hop headers', async () => {
     const fetchImpl = okFetch()
     const handler = createAuthProxyHandler({
       convexSiteUrl: 'https://site.wepaint.ai/',
@@ -246,6 +298,14 @@ describe('createAuthProxyHandler', () => {
           'x-forwarded-host': 'attacker.example',
           'x-forwarded-proto': 'https',
           'x-better-auth-forwarded-host': 'attacker.example',
+          connection: 'keep-alive, x-custom-hop',
+          'x-custom-hop': 'secret',
+          'keep-alive': 'timeout=5',
+          'proxy-connection': 'keep-alive',
+          te: 'trailers',
+          trailer: 'Expires',
+          upgrade: 'websocket',
+          forwarded: 'for=192.0.2.60;proto=http;by=203.0.113.43',
           cookie: 'a=b',
         },
       }),
@@ -260,6 +320,18 @@ describe('createAuthProxyHandler', () => {
     expect(headers.get('x-forwarded-proto')).toBe('http')
     expect(headers.get('x-better-auth-forwarded-proto')).toBe('http')
     expect(headers.get('cookie')).toBe('a=b')
+    for (const stripped of [
+      'connection',
+      'x-custom-hop',
+      'keep-alive',
+      'proxy-connection',
+      'te',
+      'trailer',
+      'upgrade',
+      'forwarded',
+    ]) {
+      expect(headers.get(stripped), stripped).toBeNull()
+    }
     expect(init!.redirect).toBe('manual')
     expect(init!.body).toBeUndefined()
   })
@@ -275,6 +347,28 @@ describe('createAuthProxyHandler', () => {
     const headers = new Headers(fetchImpl.mock.calls[0]![1]!.headers)
     expect(headers.get('x-better-auth-forwarded-host')).toBe('app.wepaint.ai')
     expect(headers.get('x-better-auth-forwarded-proto')).toBe('https')
+  })
+
+  it('rejects paths outside /api/auth or containing encoded slashes/backslashes', async () => {
+    const fetchImpl = okFetch()
+    const handler = createAuthProxyHandler({ convexSiteUrl: 'https://site.wepaint.ai', fetchImpl })
+
+    for (const badUrl of [
+      'http://app.wepaint.ai/webhooks/polar',
+      'http://app.wepaint.ai/api/auth-other',
+      'http://app.wepaint.ai/api/auth/../webhooks/polar',
+      'http://app.wepaint.ai/api/auth/..%2fwebhooks',
+      'http://app.wepaint.ai/api/auth/..%2Fwebhooks',
+      'http://app.wepaint.ai/api/auth/foo%5cbar',
+    ]) {
+      const response = await handler(new Request(badUrl))
+      expect(response.status, badUrl).toBe(400)
+    }
+    expect(fetchImpl).not.toHaveBeenCalled()
+
+    const rootAuth = await handler(new Request('http://app.wepaint.ai/api/auth'))
+    expect(rootAuth.status).toBe(200)
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
   })
 
   it('buffers POST bodies under the cap', async () => {
@@ -321,5 +415,67 @@ describe('createAuthProxyHandler', () => {
     )
     expect(response.status).toBe(413)
     expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
+  it('returns 408 when reading a slow request body times out', async () => {
+    const fetchImpl = okFetch()
+    const handler = createAuthProxyHandler({
+      convexSiteUrl: 'https://site.wepaint.ai',
+      fetchImpl,
+      bodyTimeoutMs: 25,
+    })
+    const response = await handler(streamingRequest(stalledStream()))
+    expect(response.status).toBe(408)
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
+  it('returns 504 on upstream TimeoutError and 502 on network errors', async () => {
+    const timeoutFetch = vi.fn<typeof fetch>(async () => {
+      const err = new Error('The operation timed out')
+      err.name = 'TimeoutError'
+      throw err
+    })
+    const timeoutHandler = createAuthProxyHandler({
+      convexSiteUrl: 'https://site.wepaint.ai',
+      fetchImpl: timeoutFetch,
+    })
+    const timeoutRes = await timeoutHandler(
+      new Request('http://app.wepaint.ai/api/auth/get-session'),
+    )
+    expect(timeoutRes.status).toBe(504)
+
+    const networkFetch = vi.fn<typeof fetch>(async () => {
+      throw new TypeError('fetch failed')
+    })
+    const networkHandler = createAuthProxyHandler({
+      convexSiteUrl: 'https://site.wepaint.ai',
+      fetchImpl: networkFetch,
+    })
+    const networkRes = await networkHandler(
+      new Request('http://app.wepaint.ai/api/auth/get-session'),
+    )
+    expect(networkRes.status).toBe(502)
+  })
+
+  it('ignores malformed Connection header tokens instead of throwing 500 while still stripping valid ones', async () => {
+    const fetchImpl = okFetch()
+    const handler = createAuthProxyHandler({
+      convexSiteUrl: 'https://site.wepaint.ai',
+      fetchImpl,
+    })
+    const response = await handler(
+      new Request('http://app.wepaint.ai/api/auth/get-session', {
+        headers: {
+          connection: 'foo bar, x-custom-hop, bad:name',
+          'x-custom-hop': 'should-be-stripped',
+          'x-keep-me': 'ok',
+        },
+      }),
+    )
+    expect(response.status).toBe(200)
+    const forwardedHeaders = new Headers(fetchImpl.mock.calls[0]?.[1]?.headers)
+    expect(forwardedHeaders.get('connection')).toBeNull()
+    expect(forwardedHeaders.get('x-custom-hop')).toBeNull()
+    expect(forwardedHeaders.get('x-keep-me')).toBe('ok')
   })
 })

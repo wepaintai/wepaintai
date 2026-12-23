@@ -5,9 +5,27 @@ import type { Id } from './_generated/dataModel'
 import * as imageMergerModule from './imageMerger'
 import schema from './schema'
 import { modules } from './test.setup'
+import { MAX_VIEWER_STATES_PER_SESSION } from './viewerAcks'
 
 function createTestBackend() {
   return convexTest(schema, modules)
+}
+
+function makeValidPngBytes(width = 64, height = 64): Uint8Array<ArrayBuffer> {
+  const bytes = new Uint8Array(new ArrayBuffer(128))
+  bytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0)
+  bytes.set([0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52], 8)
+  const view = new DataView(bytes.buffer)
+  view.setUint32(16, width, false)
+  view.setUint32(20, height, false)
+  return bytes
+}
+
+function makeValidPngDataUrl(width = 64, height = 64): string {
+  const bytes = makeValidPngBytes(width, height)
+  let binary = ''
+  for (const byte of bytes) binary += String.fromCharCode(byte)
+  return `data:image/png;base64,${btoa(binary)}`
 }
 
 async function seedAuthFixture(options: {
@@ -101,7 +119,7 @@ describe('AUD-004 & AUD-007 centralized session authorization', () => {
         sessionId,
         imageData: 'data:image/png;base64,' + 'A'.repeat(200),
       })
-    ).rejects.toThrow('Authentication required')
+    ).rejects.toThrow('Please sign in to remove backgrounds.')
 
     // Outsider on private session rejected before Replicate call
     const fetchMock = vi.fn()
@@ -115,7 +133,7 @@ describe('AUD-004 & AUD-007 centralized session authorization', () => {
     expect(fetchMock).not.toHaveBeenCalled()
 
     // Legitimate owner passes authorization (previously broken by createdBy vs identity.subject)
-    const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])
+    const pngBytes = makeValidPngBytes(64, 64)
     const ownerFetch = vi
       .fn()
       .mockResolvedValueOnce(
@@ -134,7 +152,7 @@ describe('AUD-004 & AUD-007 centralized session authorization', () => {
 
     const result = await asOwner.action(api.backgroundRemoval.removeBackground, {
       sessionId,
-      imageData: 'data:image/png;base64,' + 'A'.repeat(200),
+      imageData: makeValidPngDataUrl(64, 64),
     })
     expect(result.success).toBe(true)
     expect(ownerFetch).toHaveBeenCalledTimes(3)
@@ -148,12 +166,12 @@ describe('AUD-004 & AUD-007 centralized session authorization', () => {
     await expect(
       asOutsider.action(api.backgroundRemoval.removeBackground, {
         sessionId,
-        imageData: 'data:image/png;base64,' + 'A'.repeat(200),
+        imageData: makeValidPngDataUrl(64, 64),
         guestKey: 'wrong-key',
       })
     ).rejects.toThrow("You don't have permission")
 
-    const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])
+    const pngBytes = makeValidPngBytes(64, 64)
     vi.stubGlobal(
       'fetch',
       vi
@@ -172,7 +190,7 @@ describe('AUD-004 & AUD-007 centralized session authorization', () => {
 
     const result = await asOutsider.action(api.backgroundRemoval.removeBackground, {
       sessionId,
-      imageData: 'data:image/png;base64,' + 'A'.repeat(200),
+      imageData: makeValidPngDataUrl(64, 64),
       guestKey,
     })
     expect(result.success).toBe(true)
@@ -408,14 +426,59 @@ describe('AUD-004 & AUD-007 centralized session authorization', () => {
     expect(saved?.userId).toBe(ownerId)
   })
 
-  test('viewerAcks read queries enforce session access and soft-deleted sessions stay hidden', async () => {
-    const { t, ownerId, sessionId, asOwner, asOutsider } = await seedAuthFixture()
+  test('viewerAcks binds viewerId to ctx.auth, validates lastAckedStrokeOrder, bounds reads, and hides deleted sessions', async () => {
+    const editKey = 'viewer-acks-collab-key'
+    const { t, ownerId, sessionId, asOwner, asOutsider } = await seedAuthFixture({ editKey })
+
+    // Invalid lastAckedStrokeOrder values rejected
+    for (const badOrder of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await expect(
+        asOwner.mutation(api.viewerAcks.upsertViewerState, {
+          sessionId,
+          viewerId: ownerId,
+          lastAckedStrokeOrder: badOrder,
+        }),
+      ).rejects.toThrow('non-negative integer')
+    }
 
     await asOwner.mutation(api.viewerAcks.upsertViewerState, {
       sessionId,
       viewerId: ownerId,
       lastAckedStrokeOrder: 7,
     })
+
+    // Collaborator with editKey cannot spoof or delete owner's viewerId
+    await expect(
+      asOutsider.mutation(api.viewerAcks.upsertViewerState, {
+        sessionId,
+        viewerId: ownerId,
+        lastAckedStrokeOrder: 99,
+        editKey,
+      }),
+    ).rejects.toThrow('Unauthorized')
+    await expect(
+      asOutsider.mutation(api.viewerAcks.removeViewerState, {
+        sessionId,
+        viewerId: ownerId,
+        editKey,
+      }),
+    ).rejects.toThrow('Unauthorized')
+    expect(
+      await asOutsider.query(api.viewerAcks.getViewerState, {
+        sessionId,
+        viewerId: ownerId,
+        editKey,
+      }),
+    ).toBeNull()
+
+    // Unauthenticated editKey holder is rejected from viewerAcks writes
+    await expect(
+      t.mutation(api.viewerAcks.upsertViewerState, {
+        sessionId,
+        lastAckedStrokeOrder: 1,
+        editKey,
+      }),
+    ).rejects.toThrow('Unauthorized')
 
     expect(
       await asOutsider.query(api.viewerAcks.getViewerState, { sessionId, viewerId: ownerId })
@@ -426,6 +489,20 @@ describe('AUD-004 & AUD-007 centralized session authorization', () => {
     expect(
       await asOwner.query(api.viewerAcks.getViewerState, { sessionId, viewerId: ownerId })
     ).toMatchObject({ lastAckedStrokeOrder: 7 })
+
+    // getAllViewerStatesForSession is bounded to MAX_VIEWER_STATES_PER_SESSION (100)
+    await t.run(async (ctx) => {
+      for (let i = 0; i < MAX_VIEWER_STATES_PER_SESSION + 10; i++) {
+        await ctx.db.insert('viewerStates', {
+          sessionId,
+          viewerId: `seeded-viewer-${i}`,
+          lastAckedStrokeOrder: i,
+        })
+      }
+    })
+    expect(
+      await asOwner.query(api.viewerAcks.getAllViewerStatesForSession, { sessionId }),
+    ).toHaveLength(MAX_VIEWER_STATES_PER_SESSION)
 
     // Soft-delete session: reads across all session tables must return empty/null
     await t.run(async (ctx) => {

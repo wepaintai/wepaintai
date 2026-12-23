@@ -6,17 +6,19 @@ import { internal } from "./_generated/api";
 // Pending/processing AI operations older than this are settled by the
 // stale-operation sweep (the action that owned them has died).
 export const STALE_OPERATION_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes
-export const STALE_OPERATIONS_BATCH_SIZE = 100;
+// Shared total budget across all 3 AI operation tables per cron run.
+export const STALE_OPERATIONS_BATCH_SIZE = 30;
 
 // AI outputs that are not placed on the canvas within this window are deleted.
 export const UNPLACED_OUTPUT_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
-export const OUTPUT_SWEEP_BATCH_SIZE = 100;
+// Shared total budget across all 3 AI operation tables per cron run.
+export const OUTPUT_SWEEP_BATCH_SIZE = 40;
 
 // Blobs older than this that nothing references are deleted by the orphan
 // sweep. Comfortably longer than any in-flight window between storing a blob
 // and recording its id (upload intents, AI outputs, canvas snapshots).
 export const ORPHAN_BLOB_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
-export const ORPHAN_SWEEP_BATCH_SIZE = 100;
+export const ORPHAN_SWEEP_BATCH_SIZE = 25;
 
 interface StorageDeleter {
   storage: {
@@ -52,50 +54,60 @@ export async function isStorageReferenced(
   ctx: QueryCtx,
   storageId: Id<"_storage">,
 ): Promise<boolean> {
-  const uploaded = await ctx.db
-    .query("uploadedImages")
-    .withIndex("by_storage", (q) => q.eq("storageId", storageId))
-    .first();
-  if (uploaded) return true;
+  const [
+    uploaded,
+    intent,
+    aiImage,
+    generatedOutput,
+    canvasSnapshot,
+    mergeOutput,
+    removalOutput,
+    url,
+  ] = await Promise.all([
+    ctx.db
+      .query("uploadedImages")
+      .withIndex("by_storage", (q) => q.eq("storageId", storageId))
+      .first(),
+    ctx.db
+      .query("imageUploadIntents")
+      .withIndex("by_storage", (q) => q.eq("storageId", storageId))
+      .first(),
+    ctx.db
+      .query("aiGeneratedImages")
+      .withIndex("by_storage", (q) => q.eq("storageId", storageId))
+      .first(),
+    ctx.db
+      .query("aiGenerations")
+      .withIndex("by_generated_image", (q) => q.eq("generatedImageId", storageId))
+      .first(),
+    ctx.db
+      .query("aiGenerations")
+      .withIndex("by_canvas_snapshot", (q) => q.eq("canvasSnapshotId", storageId))
+      .first(),
+    ctx.db
+      .query("imageMerges")
+      .withIndex("by_merged_storage", (q) => q.eq("mergedImageStorageId", storageId))
+      .first(),
+    ctx.db
+      .query("backgroundRemovals")
+      .withIndex("by_result_storage", (q) => q.eq("resultStorageId", storageId))
+      .first(),
+    ctx.storage.getUrl(storageId),
+  ]);
 
-  const intent = await ctx.db
-    .query("imageUploadIntents")
-    .withIndex("by_storage", (q) => q.eq("storageId", storageId))
-    .first();
-  if (intent && intent.consumedAt === undefined) return true;
-
-  const aiImage = await ctx.db
-    .query("aiGeneratedImages")
-    .withIndex("by_storage", (q) => q.eq("storageId", storageId))
-    .first();
-  if (aiImage) return true;
-
-  const generatedOutput = await ctx.db
-    .query("aiGenerations")
-    .withIndex("by_generated_image", (q) => q.eq("generatedImageId", storageId))
-    .first();
-  if (generatedOutput) return true;
-
-  const canvasSnapshot = await ctx.db
-    .query("aiGenerations")
-    .withIndex("by_canvas_snapshot", (q) => q.eq("canvasSnapshotId", storageId))
-    .first();
-  if (canvasSnapshot) return true;
-
-  const mergeOutput = await ctx.db
-    .query("imageMerges")
-    .withIndex("by_merged_storage", (q) => q.eq("mergedImageStorageId", storageId))
-    .first();
-  if (mergeOutput) return true;
-
-  const removalOutput = await ctx.db
-    .query("backgroundRemovals")
-    .withIndex("by_result_storage", (q) => q.eq("resultStorageId", storageId))
-    .first();
-  if (removalOutput) return true;
+  if (
+    uploaded ||
+    (intent && intent.consumedAt === undefined) ||
+    aiImage ||
+    generatedOutput ||
+    canvasSnapshot ||
+    mergeOutput ||
+    removalOutput
+  ) {
+    return true;
+  }
 
   // AI layers written before storage tracking only stored the blob's URL
-  const url = await ctx.storage.getUrl(storageId);
   if (url) {
     const legacyLayer = await ctx.db
       .query("aiGeneratedImages")
@@ -154,38 +166,40 @@ export async function resolveAIOutputOwner(
   }
 
   // Never allow attaching raw uploads, upload intents, or temporary snapshots
-  const uploaded = await ctx.db
-    .query("uploadedImages")
-    .withIndex("by_storage", (q) => q.eq("storageId", storageId))
-    .first();
-  if (uploaded) throw denied();
-  const intent = await ctx.db
-    .query("imageUploadIntents")
-    .withIndex("by_storage", (q) => q.eq("storageId", storageId))
-    .first();
-  if (intent) throw denied();
-  const snapshot = await ctx.db
-    .query("aiGenerations")
-    .withIndex("by_canvas_snapshot", (q) => q.eq("canvasSnapshotId", storageId))
-    .first();
-  if (snapshot) throw denied();
+  const [uploaded, intent, snapshot] = await Promise.all([
+    ctx.db
+      .query("uploadedImages")
+      .withIndex("by_storage", (q) => q.eq("storageId", storageId))
+      .first(),
+    ctx.db
+      .query("imageUploadIntents")
+      .withIndex("by_storage", (q) => q.eq("storageId", storageId))
+      .first(),
+    ctx.db
+      .query("aiGenerations")
+      .withIndex("by_canvas_snapshot", (q) => q.eq("canvasSnapshotId", storageId))
+      .first(),
+  ]);
+  if (uploaded || intent || snapshot) throw denied();
 
-  const generations = await ctx.db
-    .query("aiGenerations")
-    .withIndex("by_generated_image", (q) => q.eq("generatedImageId", storageId))
-    .collect();
-  const merges = await ctx.db
-    .query("imageMerges")
-    .withIndex("by_merged_storage", (q) => q.eq("mergedImageStorageId", storageId))
-    .collect();
-  const removals = await ctx.db
-    .query("backgroundRemovals")
-    .withIndex("by_result_storage", (q) => q.eq("resultStorageId", storageId))
-    .collect();
-  const layers = await ctx.db
-    .query("aiGeneratedImages")
-    .withIndex("by_storage", (q) => q.eq("storageId", storageId))
-    .collect();
+  const [generations, merges, removals, layers] = await Promise.all([
+    ctx.db
+      .query("aiGenerations")
+      .withIndex("by_generated_image", (q) => q.eq("generatedImageId", storageId))
+      .collect(),
+    ctx.db
+      .query("imageMerges")
+      .withIndex("by_merged_storage", (q) => q.eq("mergedImageStorageId", storageId))
+      .collect(),
+    ctx.db
+      .query("backgroundRemovals")
+      .withIndex("by_result_storage", (q) => q.eq("resultStorageId", storageId))
+      .collect(),
+    ctx.db
+      .query("aiGeneratedImages")
+      .withIndex("by_storage", (q) => q.eq("storageId", storageId))
+      .collect(),
+  ]);
 
   const all = [...generations, ...merges, ...removals, ...layers];
   if (all.length === 0 || all.some((owner) => owner.sessionId !== sessionId)) throw denied();
@@ -224,43 +238,66 @@ export async function transferAIOutputToLayer(
  * Cron: delete AI outputs that were never placed on the canvas (the client
  * discarded them, failed to place them, or went away) once their TTL passed.
  * Clears the output reference and deletes the blob in one transaction.
- * Bounded per run; reschedules itself while a batch comes back full.
+ * Shares a single per-run budget across all 3 tables and reschedules itself
+ * while more expired outputs remain.
  */
 export const expireUnplacedOutputs = internalMutation({
   args: {},
   returns: v.object({ expired: v.number() }),
   handler: async (ctx) => {
     const now = Date.now();
+    let remaining = OUTPUT_SWEEP_BATCH_SIZE;
     let expired = 0;
     let more = false;
-    const generations = await ctx.db
-      .query("aiGenerations")
-      .withIndex("by_output_expires", (q) => q.gt("outputExpiresAt", 0).lt("outputExpiresAt", now))
-      .take(OUTPUT_SWEEP_BATCH_SIZE);
-    for (const row of generations) {
-      await ctx.db.patch(row._id, { generatedImageId: undefined, outputExpiresAt: undefined });
-      await deleteStorageIfUnreferenced(ctx, row.generatedImageId);
-    }
-    const merges = await ctx.db
-      .query("imageMerges")
-      .withIndex("by_output_expires", (q) => q.gt("outputExpiresAt", 0).lt("outputExpiresAt", now))
-      .take(OUTPUT_SWEEP_BATCH_SIZE);
-    for (const row of merges) {
-      await ctx.db.patch(row._id, { mergedImageStorageId: undefined, outputExpiresAt: undefined });
-      await deleteStorageIfUnreferenced(ctx, row.mergedImageStorageId);
-    }
-    const removals = await ctx.db
-      .query("backgroundRemovals")
-      .withIndex("by_output_expires", (q) => q.gt("outputExpiresAt", 0).lt("outputExpiresAt", now))
-      .take(OUTPUT_SWEEP_BATCH_SIZE);
-    for (const row of removals) {
-      await ctx.db.patch(row._id, { resultStorageId: undefined, outputExpiresAt: undefined });
-      await deleteStorageIfUnreferenced(ctx, row.resultStorageId);
-    }
-    for (const batch of [generations, merges, removals]) {
+
+    if (remaining > 0) {
+      const generations = await ctx.db
+        .query("aiGenerations")
+        .withIndex("by_output_expires", (q) => q.gt("outputExpiresAt", 0).lt("outputExpiresAt", now))
+        .take(remaining + 1);
+      if (generations.length > remaining) more = true;
+      const batch = generations.slice(0, remaining);
+      for (const row of batch) {
+        await ctx.db.patch(row._id, { generatedImageId: undefined, outputExpiresAt: undefined });
+        await deleteStorageIfUnreferenced(ctx, row.generatedImageId);
+      }
       expired += batch.length;
-      if (batch.length === OUTPUT_SWEEP_BATCH_SIZE) more = true;
+      remaining -= batch.length;
     }
+
+    if (remaining > 0) {
+      const merges = await ctx.db
+        .query("imageMerges")
+        .withIndex("by_output_expires", (q) => q.gt("outputExpiresAt", 0).lt("outputExpiresAt", now))
+        .take(remaining + 1);
+      if (merges.length > remaining) more = true;
+      const batch = merges.slice(0, remaining);
+      for (const row of batch) {
+        await ctx.db.patch(row._id, { mergedImageStorageId: undefined, outputExpiresAt: undefined });
+        await deleteStorageIfUnreferenced(ctx, row.mergedImageStorageId);
+      }
+      expired += batch.length;
+      remaining -= batch.length;
+    } else {
+      more = true;
+    }
+
+    if (remaining > 0) {
+      const removals = await ctx.db
+        .query("backgroundRemovals")
+        .withIndex("by_output_expires", (q) => q.gt("outputExpiresAt", 0).lt("outputExpiresAt", now))
+        .take(remaining + 1);
+      if (removals.length > remaining) more = true;
+      const batch = removals.slice(0, remaining);
+      for (const row of batch) {
+        await ctx.db.patch(row._id, { resultStorageId: undefined, outputExpiresAt: undefined });
+        await deleteStorageIfUnreferenced(ctx, row.resultStorageId);
+      }
+      expired += batch.length;
+    } else {
+      more = true;
+    }
+
     if (more) {
       await ctx.scheduler.runAfter(0, internal.storageLifecycle.expireUnplacedOutputs, {});
     }
@@ -271,39 +308,38 @@ export const expireUnplacedOutputs = internalMutation({
 /**
  * Cron backstop for blobs no code path got to delete: a blob stored right
  * before an action died (before its id was recorded), uploads that were never
- * committed, and blobs from before storage tracking. Walks `_storage` oldest
- * first in bounded batches (rescheduling itself with a creation-time cursor)
- * and deletes every blob older than ORPHAN_BLOB_TTL_MS that
- * isStorageReferenced says nothing references; the check and the delete run
- * in the same transaction.
+ * committed, and blobs from before storage tracking. Paginates `_storage`
+ * oldest first with Convex cursors (so same-millisecond blobs across batch
+ * boundaries are never skipped) and deletes every blob older than
+ * ORPHAN_BLOB_TTL_MS that isStorageReferenced says nothing references; the
+ * check and delete run in the same transaction.
  */
 export const sweepOrphanedStorage = internalMutation({
-  args: { after: v.optional(v.number()) },
+  args: {
+    cursor: v.optional(v.union(v.string(), v.null())),
+    cutoff: v.optional(v.number()),
+  },
   returns: v.object({ scanned: v.number(), deleted: v.number(), done: v.boolean() }),
   handler: async (ctx, args) => {
-    const cutoff = Date.now() - ORPHAN_BLOB_TTL_MS;
-    const after = args.after;
-    const blobs = await ctx.db.system
+    const cutoff = args.cutoff ?? Date.now() - ORPHAN_BLOB_TTL_MS;
+    const page = await ctx.db.system
       .query("_storage")
-      .withIndex("by_creation_time", (q) =>
-        after !== undefined
-          ? q.gt("_creationTime", after).lt("_creationTime", cutoff)
-          : q.lt("_creationTime", cutoff),
-      )
-      .take(ORPHAN_SWEEP_BATCH_SIZE);
+      .withIndex("by_creation_time", (q) => q.lt("_creationTime", cutoff))
+      .paginate({ numItems: ORPHAN_SWEEP_BATCH_SIZE, cursor: args.cursor ?? null });
 
     let deleted = 0;
-    for (const blob of blobs) {
+    for (const blob of page.page) {
       if (await isStorageReferenced(ctx, blob._id)) continue;
       if (await safeDeleteStorage(ctx, blob._id)) deleted += 1;
     }
 
-    const done = blobs.length < ORPHAN_SWEEP_BATCH_SIZE;
+    const done = page.isDone;
     if (!done) {
       await ctx.scheduler.runAfter(0, internal.storageLifecycle.sweepOrphanedStorage, {
-        after: blobs[blobs.length - 1]._creationTime,
+        cursor: page.continueCursor,
+        cutoff,
       });
     }
-    return { scanned: blobs.length, deleted, done };
+    return { scanned: page.page.length, deleted, done };
   },
 });

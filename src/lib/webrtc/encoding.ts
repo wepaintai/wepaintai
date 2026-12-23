@@ -1,5 +1,12 @@
 import type { PreviewPacket, CursorPacket, P2PPacket } from './types';
 
+const MIN_NORMALIZED_COORD = -0.5;
+const MAX_NORMALIZED_COORD = 1.5;
+
+function isValidCoord(value: number): boolean {
+  return Number.isFinite(value) && value >= MIN_NORMALIZED_COORD && value <= MAX_NORMALIZED_COORD;
+}
+
 /**
  * Encode a preview packet into a compact binary format
  * Format (22 bytes total):
@@ -32,11 +39,11 @@ export function encodePreviewPacket(packet: PreviewPacket): ArrayBuffer {
 }
 
 /**
- * Decode a binary buffer back into a preview packet
+ * Decode a binary buffer back into a preview packet, rejecting malformed or
+ * out-of-range payloads from untrusted peers.
  */
 export function decodePreviewPacket(buffer: ArrayBuffer): PreviewPacket | null {
   if (buffer.byteLength !== 22) {
-    console.error('Invalid packet size:', buffer.byteLength);
     return null;
   }
   
@@ -45,20 +52,37 @@ export function decodePreviewPacket(buffer: ArrayBuffer): PreviewPacket | null {
   // Read type
   const type = String.fromCharCode(view.getUint8(0), view.getUint8(1));
   if (type !== 'pt') {
-    console.error('Invalid packet type:', type);
     return null;
   }
   
-  // Read stroke ID
+  // Read stroke ID (printable ASCII only; optional trailing NUL padding allowed)
   let id = '';
+  let sawNull = false;
   for (let i = 0; i < 8; i++) {
-    id += String.fromCharCode(view.getUint8(2 + i));
+    const byte = view.getUint8(2 + i);
+    if (byte === 0) {
+      sawNull = true;
+      continue;
+    }
+    if (sawNull || byte < 0x20 || byte > 0x7e) {
+      return null;
+    }
+    id += String.fromCharCode(byte);
+  }
+  if (id.trim().length === 0) {
+    return null;
   }
   
-  // Read coordinates and pressure
+  // Read and validate coordinates and pressure
   const x = view.getFloat32(10, true);
   const y = view.getFloat32(14, true);
-  const p = view.getFloat32(18, true);
+  const rawPressure = view.getFloat32(18, true);
+
+  if (!isValidCoord(x) || !isValidCoord(y) || !Number.isFinite(rawPressure)) {
+    return null;
+  }
+
+  const p = Math.min(1, Math.max(0, rawPressure));
   
   return {
     t: 'pt',
@@ -71,7 +95,7 @@ export function decodePreviewPacket(buffer: ArrayBuffer): PreviewPacket | null {
 
 /**
  * Encode a cursor packet into a compact binary format
- * Format (10 bytes total):
+ * Format (11 bytes total):
  * - Type: 2 bytes ('cu' for cursor)
  * - X: 4 bytes (float32, 0-1 normalized)
  * - Y: 4 bytes (float32, 0-1 normalized) 
@@ -96,7 +120,7 @@ export function encodeCursorPacket(packet: CursorPacket): ArrayBuffer {
 }
 
 /**
- * Decode a cursor packet
+ * Decode a cursor packet, rejecting non-finite or out-of-bounds coordinates.
  */
 export function decodeCursorPacket(buffer: ArrayBuffer): CursorPacket | null {
   if (buffer.byteLength !== 11) {
@@ -111,12 +135,19 @@ export function decodeCursorPacket(buffer: ArrayBuffer): CursorPacket | null {
     return null;
   }
   
-  // Read coordinates and state
+  const x = view.getFloat32(2, true);
+  const y = view.getFloat32(6, true);
+  const drawingByte = view.getUint8(10);
+
+  if (!isValidCoord(x) || !isValidCoord(y) || (drawingByte !== 0 && drawingByte !== 1)) {
+    return null;
+  }
+  
   return {
     t: 'cu',
-    x: view.getFloat32(2, true),
-    y: view.getFloat32(6, true),
-    drawing: view.getUint8(10) === 1,
+    x,
+    y,
+    drawing: drawingByte === 1,
   };
 }
 
@@ -165,16 +196,12 @@ export function decodeBatch(buffer: ArrayBuffer): PreviewPacket[] {
   }
   
   const view = new DataView(buffer);
-  const count = view.getUint16(0, true);
+  const maxCount = Math.floor((buffer.byteLength - 2) / 22);
+  const count = Math.min(view.getUint16(0, true), maxCount);
   const packets: PreviewPacket[] = [];
   
   let offset = 2;
   for (let i = 0; i < count; i++) {
-    if (offset + 22 > buffer.byteLength) {
-      console.error('Buffer underrun while decoding batch');
-      break;
-    }
-    
     const packetBuffer = buffer.slice(offset, offset + 22);
     const packet = decodePreviewPacket(packetBuffer);
     if (packet) {

@@ -20,32 +20,43 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
-
-      - name: Enable Corepack
-        run: corepack enable
+          cache: pnpm
 
       - name: Install dependencies
-        run: corepack pnpm install --frozen-lockfile
+        run: pnpm install --frozen-lockfile
+
+      - name: Audit production dependencies
+        run: pnpm audit --prod --audit-level=high
 
       - name: Typecheck
-        run: corepack pnpm typecheck
+        run: pnpm typecheck
+
+      - name: Ensure zsh is installed
+        run: |
+          if ! command -v zsh >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y zsh
+          fi
 
       - name: Run tests
-        run: corepack pnpm test:run
+        run: pnpm test:run
 
       - name: Lint
-        run: corepack pnpm exec eslint . --quiet
+        run: pnpm exec eslint . --quiet
 
-      - name: Validate preview shell scripts
+      - name: Validate shell scripts
         run: |
           bash -n selfhost/preview/*.sh
           shellcheck -x -P SCRIPTDIR selfhost/preview/*.sh
+          zsh -n selfhost/bin/*.sh
 
       - name: Production build
         env:
           VITE_CONVEX_URL: https://example.convex.cloud
           VITE_CONVEX_SITE_URL: https://example.convex.site
-        run: corepack pnpm build
+        run: pnpm build

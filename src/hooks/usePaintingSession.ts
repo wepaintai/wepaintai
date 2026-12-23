@@ -2,7 +2,6 @@ import { useQuery, useMutation } from "convex/react";
 import { api } from "../../convex/_generated/api";
 import { Id } from "../../convex/_generated/dataModel";
 import { useCallback, useEffect, useState, useRef, useMemo, useSyncExternalStore } from "react";
-import { p2pLogger } from "../lib/p2p-logger";
 import { createStableStrokeReuser } from "../utils/stableStrokes";
 import { holdCapabilitiesWhileLoading, resolveSessionCapabilities } from "../utils/sessionCapabilities";
 import {
@@ -19,6 +18,7 @@ import {
   getPresenceClient,
   getSelfPresence,
   setSelfPresence,
+  subscribePresenceAuth,
   useSelfPresenceId,
 } from "../lib/presenceClient";
 import {
@@ -26,6 +26,7 @@ import {
   getGuestKey,
   setGuestKey,
   removeGuestKey,
+  subscribeGuestKeys,
   getEditKey,
   removeEditKey,
   subscribeEditKeys,
@@ -54,6 +55,7 @@ export interface Stroke {
   strokeOrder: number;
   isEraser?: boolean;
   colorMode?: 'solid' | 'rainbow';
+  coordSpace?: 'stage' | 'layer';
 }
 
 export interface UserPresence {
@@ -93,9 +95,8 @@ export interface CurrentUser {
 
 export interface UsePaintingSessionOptions {
   /**
-   * Whether to subscribe to Convex liveStrokes. The main editor renders
-   * real-time previews over WebRTC P2P and does not render Convex liveStrokes,
-   * so it disables this subscription to avoid an unused reactive query.
+   * Deprecated: real-time previews travel over WebRTC P2P; kept optional for
+   * caller compatibility.
    */
   includeLiveStrokes?: boolean;
 }
@@ -134,15 +135,27 @@ function createGuestIdentity(clientId: string): CurrentUser {
   };
 }
 
+/**
+ * Resolve the Convex HTTP site origin for `sendBeacon` leave notifications,
+ * falling back from Convex Cloud `<name>.convex.cloud` to `<name>.convex.site`.
+ */
+function getConvexSiteOrigin(
+  env: { VITE_CONVEX_SITE_URL?: string; VITE_CONVEX_URL?: string } = import.meta.env
+): string | null {
+  let site = env.VITE_CONVEX_SITE_URL;
+  if (!site && env.VITE_CONVEX_URL && /\.convex\.cloud\/?$/.test(env.VITE_CONVEX_URL)) {
+    site = env.VITE_CONVEX_URL.replace(/\.convex\.cloud\/?$/, ".convex.site");
+  }
+  return site ? site.replace(/\/+$/, "") : null;
+}
+
 const noopSubscribe = () => () => {};
 const getServerClientId = () => null;
 
 export function usePaintingSession(
   sessionId: Id<"paintingSessions"> | null,
-  options?: UsePaintingSessionOptions
+  _options?: UsePaintingSessionOptions
 ) {
-  const includeLiveStrokes = options?.includeLiveStrokes ?? true;
-
   // Get current authenticated user from Better Auth
   const authenticatedUser = useQuery(api.auth.getCurrentUser);
 
@@ -173,15 +186,21 @@ export function usePaintingSession(
     key: string;
   } | null>(null);
 
-  // Queries
+  // Subscribe to guestKey & editKey stores cleanly for SSR + cross-tab reactivity
+  const storedGuestKey = useSyncExternalStore(
+    subscribeGuestKeys,
+    () => getGuestKey(sessionId),
+    () => null,
+  );
   const localGuestKey =
-    getGuestKey(sessionId) ||
+    storedGuestKey ||
     (sessionId && createdGuestKey?.sessionId === sessionId ? createdGuestKey.key : null);
   const localEditKey = useSyncExternalStore(
     subscribeEditKeys,
     () => getEditKey(sessionId),
     () => null,
   );
+
   // Always fetch session when we have an ID; backend will enforce access.
   // getSession accepts an arbitrary string and reports not_found for malformed
   // IDs, so a mangled ?session= URL param never throws a validation error.
@@ -196,12 +215,14 @@ export function usePaintingSession(
       : "skip"
   );
   const session = sessionResult?.status === "ok" ? sessionResult.session : null;
+
   // A pre-AUD-005 backend omits canEdit/isOwner: resolveSessionCapabilities
   // treats that as unknown (owners keep editing) instead of read-only for all.
   const resolvedCapabilities = resolveSessionCapabilities(sessionResult, {
     currentUserId: authenticatedUser?._id ?? null,
     hasGuestKey: !!localGuestKey,
   });
+
   // useQuery returns undefined for a moment whenever its args change (e.g. the
   // guest-key claim on sign-in). Keep the last resolved capabilities for the
   // same session through that gap so the P2P manager and presence heartbeat
@@ -212,29 +233,32 @@ export function usePaintingSession(
     canEdit: boolean;
     isOwner: boolean;
   } | null>(null);
+  if (
+    sessionId &&
+    sessionResult !== undefined &&
+    (!lastCapabilities ||
+      lastCapabilities.sessionId !== sessionId ||
+      lastCapabilities.canEdit !== resolvedCapabilities.canEdit ||
+      lastCapabilities.isOwner !== resolvedCapabilities.isOwner)
+  ) {
+    setLastCapabilities({
+      sessionId,
+      canEdit: resolvedCapabilities.canEdit,
+      isOwner: resolvedCapabilities.isOwner,
+    });
+  }
   const { canEdit, isOwner } = holdCapabilitiesWhileLoading({
     sessionId,
     sessionResult,
     resolved: resolvedCapabilities,
     last: lastCapabilities,
   });
-  useEffect(() => {
-    if (!sessionId || sessionResult === undefined) return;
-    setLastCapabilities((prev) =>
-      prev &&
-      prev.sessionId === sessionId &&
-      prev.canEdit === resolvedCapabilities.canEdit &&
-      prev.isOwner === resolvedCapabilities.isOwner
-        ? prev
-        : {
-            sessionId,
-            canEdit: resolvedCapabilities.canEdit,
-            isOwner: resolvedCapabilities.isOwner,
-          }
-    );
-  }, [sessionId, sessionResult, resolvedCapabilities.canEdit, resolvedCapabilities.isOwner]);
+
   const canEditRef = useRef(canEdit);
-  canEditRef.current = canEdit;
+  useEffect(() => {
+    canEditRef.current = canEdit;
+  }, [canEdit]);
+
   // 'loading' until both the session query and auth state have resolved, so
   // the UI never flashes an unauthorized/not-found state for the owner.
   const sessionStatus: 'loading' | 'ok' | 'not_found' | 'unauthorized' =
@@ -242,28 +266,21 @@ export function usePaintingSession(
       ? 'loading'
       : sessionResult.status;
   const canReadSessionData = sessionStatus === 'ok';
-  
+
   const strokes = useQuery(
     api.strokes.getSessionStrokes,
     sessionId && canReadSessionData
       ? { sessionId, guestKey: localGuestKey || undefined, editKey: localEditKey || undefined }
       : "skip"
   );
-  
+
   const presence = useQuery(
     api.presence.getSessionPresence,
     sessionId && canReadSessionData
       ? { sessionId, guestKey: localGuestKey || undefined, editKey: localEditKey || undefined }
       : "skip"
   );
-  
-  const liveStrokes = useQuery(
-    api.liveStrokes.getLiveStrokes,
-    includeLiveStrokes && sessionId && canReadSessionData
-      ? { sessionId, guestKey: localGuestKey || undefined, editKey: localEditKey || undefined }
-      : "skip"
-  );
-  
+
   const undoRedoAvailability = useQuery(
     api.strokes.getUndoRedoAvailability,
     sessionId && canReadSessionData
@@ -278,27 +295,7 @@ export function usePaintingSession(
   const removeLastStroke = useMutation(api.strokes.removeLastStroke);
   const restoreLastDeletedStroke = useMutation(api.strokes.restoreLastDeletedStroke);
   const leaveSession = useMutation(api.presence.leaveSession);
-  const updateLiveStroke = useMutation(api.liveStrokes.updateLiveStroke);
-  const clearLiveStroke = useMutation(api.liveStrokes.clearLiveStroke);
-  const clearSessionLiveStrokes = useMutation(api.liveStrokes.clearSessionLiveStrokes);
-  const upsertViewerState = useMutation(api.viewerAcks.upsertViewerState);
-  const removeViewerState = useMutation(api.viewerAcks.removeViewerState);
   const claimGuestSession = useMutation(api.paintingSessions.claimGuestSession);
-  
-  // For viewer state, use user ID if authenticated, otherwise use name as viewer ID
-  const viewerId = currentUser.id || currentUser.name;
-  const getViewerState = useQuery(api.viewerAcks.getViewerState,
-    sessionId && viewerId && canReadSessionData
-      ? {
-          sessionId,
-          viewerId,
-          guestKey: localGuestKey || undefined,
-          editKey: localEditKey || undefined,
-        }
-      : "skip"
-  );
-
-  const localLastAckedStrokeOrderRef = useRef<number>(0);
 
   // Drop a stale/revoked edit key once the backend confirms it no longer grants
   // edit access, along with any queued strokes that relied on it (they can
@@ -325,7 +322,7 @@ export function usePaintingSession(
     if (!guestKey) return;
     if (claimingGuestSessionRef.current) return;
     claimingGuestSessionRef.current = true;
-    claimGuestSession({ sessionId, guestKey })
+    claimGuestSession({ sessionId, guestKey, guestId: getClientId() })
       .then(() => {
         // On success the key is spent; on "invalid" it's provably useless
         // (wrong key or someone else owns the session) — either way, drop the
@@ -343,36 +340,6 @@ export function usePaintingSession(
         claimingGuestSessionRef.current = false;
       });
   }, [sessionId, authenticatedUser, session, claimGuestSession]);
-
-  // Reset per-session ack tracking when switching sessions
-  useEffect(() => {
-    localLastAckedStrokeOrderRef.current = 0;
-  }, [sessionId]);
-
-  // Effect to initialize lastAckedStrokeOrder from server
-  useEffect(() => {
-    if (getViewerState?.lastAckedStrokeOrder) {
-      localLastAckedStrokeOrderRef.current = getViewerState.lastAckedStrokeOrder;
-    }
-  }, [getViewerState]);
-
-
-  // Effect to process strokes and update viewer acknowledgement (editors only)
-  useEffect(() => {
-    if (canEdit && strokes && strokes.length > 0 && sessionId && currentUser.id) {
-      const maxStrokeOrder = strokes.reduce((max, stroke) => Math.max(max, stroke.strokeOrder), 0);
-      if (maxStrokeOrder > localLastAckedStrokeOrderRef.current) {
-        localLastAckedStrokeOrderRef.current = maxStrokeOrder;
-        upsertViewerState({
-          sessionId,
-          viewerId: currentUser.id,
-          lastAckedStrokeOrder: maxStrokeOrder,
-          guestKey: localGuestKey || undefined,
-          editKey: localEditKey || undefined,
-        }).catch((e) => reportSyncFailure(e));
-      }
-    }
-  }, [canEdit, strokes, sessionId, currentUser.id, upsertViewerState, localGuestKey, localEditKey]);
 
   // Create a new session
   const createNewSession = useCallback(async (
@@ -409,16 +376,18 @@ export function usePaintingSession(
     opacity: number = 1,
     isEraser: boolean = false,
     layerId?: string | null,
-    colorMode?: 'solid' | 'rainbow'
+    colorMode?: 'solid' | 'rainbow',
+    coordSpace?: 'stage' | 'layer'
   ) => {
     if (!sessionId || !canEdit) return;
-    
-    console.log('[usePaintingSession] Adding stroke with isEraser:', isEraser, 'layerId:', layerId, 'colorMode:', colorMode);
+
+    if (import.meta.env.DEV) {
+      console.log('[usePaintingSession] Adding stroke with isEraser:', isEraser, 'layerId:', layerId, 'colorMode:', colorMode);
+    }
 
     const strokeArgs = {
       sessionId,
       layerId: layerId ? (layerId as Id<"paintLayers"> | Id<"uploadedImages"> | Id<"aiGeneratedImages">) : undefined,
-      userId: currentUser.id || undefined,  // Allow undefined for guest users
       userColor: currentUser.color,
       points,
       brushColor,
@@ -426,6 +395,7 @@ export function usePaintingSession(
       opacity,
       isEraser,
       colorMode,
+      ...(coordSpace ? { coordSpace } : {}),
       guestKey: localGuestKey || undefined,
       editKey: localEditKey || undefined,
     };
@@ -455,7 +425,7 @@ export function usePaintingSession(
     } finally {
       endInFlightStroke();
     }
-  }, [sessionId, canEdit, addStroke, currentUser, localGuestKey, localEditKey]);
+  }, [sessionId, canEdit, addStroke, currentUser.color, localGuestKey, localEditKey]);
 
   // Opaque id of this browser's own presence row (from updatePresence), used
   // to filter ourselves out of presence lists. Guests' per-browser client id
@@ -539,6 +509,7 @@ export function usePaintingSession(
 
   // Presence heartbeat every 20s: flush anything queued, or re-send the last
   // position so lastSeen stays fresh and idle users still count as online.
+  // Also flush any queued presence immediately when the presence client finishes auth.
   useEffect(() => {
     if (!sessionId || !canEdit) return;
 
@@ -546,6 +517,12 @@ export function usePaintingSession(
       clearInterval(presenceIntervalRef.current);
       presenceIntervalRef.current = null;
     }
+
+    const unsubscribeAuth = subscribePresenceAuth(() => {
+      if (pendingPresenceRef.current) {
+        void flushPresence();
+      }
+    });
 
     presenceIntervalRef.current = setInterval(() => {
       if (!pendingPresenceRef.current && lastSentPresenceRef.current) {
@@ -555,6 +532,7 @@ export function usePaintingSession(
     }, 20000); // 20s
 
     return () => {
+      unsubscribeAuth();
       if (presenceIntervalRef.current) {
         clearInterval(presenceIntervalRef.current);
         presenceIntervalRef.current = null;
@@ -598,34 +576,17 @@ export function usePaintingSession(
   // Clear all strokes from the session (owner only)
   const clearSession = useCallback(async () => {
     if (!sessionId || !isOwner) return;
-    
-    // Clear both completed strokes and live strokes
+
     try {
-      await Promise.all([
-        clearSessionMutation({ sessionId, guestKey: localGuestKey || undefined }),
-        clearSessionLiveStrokes({ sessionId, guestKey: localGuestKey || undefined })
-      ]);
+      await clearSessionMutation({ sessionId, guestKey: localGuestKey || undefined });
+      reportSyncSuccess();
     } catch (e) {
       // Surface via the sync banner instead of failing silently, then rethrow
       // so the caller's own error handling still runs.
       reportSyncFailure(e);
       throw e;
     }
-    
-    // Reset local acknowledgment state
-    localLastAckedStrokeOrderRef.current = 0;
-    
-    // Update viewer state to reflect cleared session
-    if (currentUser.id) {
-      await upsertViewerState({
-        sessionId,
-        viewerId: currentUser.id,
-        lastAckedStrokeOrder: 0,
-        guestKey: localGuestKey || undefined,
-        editKey: localEditKey || undefined,
-      });
-    }
-  }, [sessionId, isOwner, clearSessionMutation, clearSessionLiveStrokes, currentUser.id, upsertViewerState, localGuestKey, localEditKey]);
+  }, [sessionId, isOwner, clearSessionMutation, localGuestKey]);
 
   // Undo the last stroke
   const undoLastStroke = useCallback(async () => {
@@ -665,117 +626,14 @@ export function usePaintingSession(
     }
   }, [sessionId, canEdit, restoreLastDeletedStroke, localGuestKey, localEditKey]);
 
-  // Throttle live stroke updates to reduce lag
-  const liveStrokeUpdateRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pendingLiveStrokeRef = useRef<{
-    points: PaintPoint[];
-    brushColor: string;
-    brushSize: number;
-    opacity: number;
-    colorMode?: 'solid' | 'rainbow';
-  } | null>(null);
-  const lastUpdateTimeRef = useRef<number>(0);
-
-  // Update live stroke (for in-progress drawing) with throttling
-  const updateLiveStrokeForUser = useCallback((
-    points: PaintPoint[],
-    brushColor: string,
-    brushSize: number,
-    opacity: number = 1,
-    colorMode?: 'solid' | 'rainbow'
-  ) => {
-    if (!sessionId || !canEdit) return;
-    
-    const now = Date.now();
-    const timeSinceLastUpdate = now - lastUpdateTimeRef.current;
-    
-    // Store the latest stroke data
-    pendingLiveStrokeRef.current = { points, brushColor, brushSize, opacity, colorMode };
-    
-    // If this is the first point or enough time has passed, update immediately
-    if (points.length === 1 || timeSinceLastUpdate >= 16) { // ~60 FPS for immediate updates
-      lastUpdateTimeRef.current = now;
-      p2pLogger.logConvex('updateLiveStroke', { pointCount: points.length });
-      updateLiveStroke({
-        sessionId,
-        userId: currentUser.id || undefined,
-        guestId: currentUser.id ? undefined : getClientId(),
-        userColor: currentUser.color,
-        userName: currentUser.name,
-        points,
-        brushColor,
-        brushSize,
-        opacity,
-        colorMode,
-        guestKey: localGuestKey || undefined,
-        editKey: localEditKey || undefined,
-      }).catch((e) => reportSyncFailure(e));
-      pendingLiveStrokeRef.current = null;
-      
-      // Clear any pending timeout since we just updated
-      if (liveStrokeUpdateRef.current) {
-        clearTimeout(liveStrokeUpdateRef.current);
-        liveStrokeUpdateRef.current = null;
-      }
-      return;
-    }
-    
-    // Clear existing timeout
-    if (liveStrokeUpdateRef.current) {
-      clearTimeout(liveStrokeUpdateRef.current);
-    }
-    
-    // Throttle subsequent updates to every 16ms (~60 FPS) for smooth performance
-    liveStrokeUpdateRef.current = setTimeout(() => {
-      const pending = pendingLiveStrokeRef.current;
-      if (pending) {
-        lastUpdateTimeRef.current = Date.now();
-        p2pLogger.logConvex('updateLiveStroke (throttled)', { pointCount: pending.points.length });
-        updateLiveStroke({
-          sessionId,
-          userId: currentUser.id || undefined,
-          guestId: currentUser.id ? undefined : getClientId(),
-          userColor: currentUser.color,
-          userName: currentUser.name,
-          points: pending.points,
-          brushColor: pending.brushColor,
-          brushSize: pending.brushSize,
-          opacity: pending.opacity,
-          colorMode: pending.colorMode,
-          guestKey: localGuestKey || undefined,
-          editKey: localEditKey || undefined,
-        }).catch((e) => reportSyncFailure(e));
-        pendingLiveStrokeRef.current = null;
-      }
-      liveStrokeUpdateRef.current = null;
-    }, 16); // 16ms throttle (~60 FPS)
-  }, [sessionId, canEdit, updateLiveStroke, currentUser, localGuestKey, localEditKey]);
-
-  // Clear live stroke (when finishing drawing). Guests are keyed by their
-  // stable per-browser client id instead of a user id.
-  const clearLiveStrokeForUser = useCallback(async () => {
-    if (!sessionId || !canEdit) return;
-
-    return await clearLiveStroke({
-      sessionId,
-      userId: currentUser.id || undefined,
-      guestId: currentUser.id ? undefined : getClientId(),
-      guestKey: localGuestKey || undefined,
-      editKey: localEditKey || undefined,
-    });
-  }, [sessionId, canEdit, currentUser.id, clearLiveStroke, localGuestKey, localEditKey]);
-
-  // Leave session on unmount / session (or identity) change and cleanup timeouts.
+  // Leave session on unmount / session (or identity) change.
   //
   // The effect is keyed only on the session and the viewer identity — never on
   // load state — so a transient return to "loading" (e.g. while a guest key is
-  // claimed on sign-in) can't remove our presence row or viewer state. The
-  // leave itself is deferred one tick and cancelled if the same session/viewer
-  // re-subscribes immediately, which is what React StrictMode's simulated
-  // unmount/remount does in development.
-  // Sessions this hook has had edit access to. The leave cleanup checks this
-  // instead of the live canEdit: by the time a session switch's cleanup runs,
-  // canEdit already describes the *new* (still loading) session.
+  // claimed on sign-in) can't remove our presence row. The leave itself is
+  // deferred one tick and cancelled if the same session/viewer re-subscribes
+  // immediately, which is what React StrictMode's simulated unmount/remount
+  // does in development.
   const editorSessionsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     if (sessionId && canEdit) editorSessionsRef.current.add(sessionId);
@@ -799,11 +657,10 @@ export function usePaintingSession(
 
     // Tab close / navigation away never runs React cleanup reliably, and
     // WebSocket mutations don't flush during pagehide — use sendBeacon to an
-    // HTTP action so presence and any in-progress live stroke are removed
-    // immediately instead of lingering until the staleness cutoffs.
+    // HTTP action so presence is removed immediately instead of lingering.
     const handlePageHide = () => {
       if (!currentSessionId || !canEditRef.current) return;
-      const siteUrl = import.meta.env.VITE_CONVEX_SITE_URL;
+      const siteUrl = getConvexSiteOrigin();
       if (!siteUrl || typeof navigator.sendBeacon !== "function") return;
       // The leave token (issued to us by updatePresence) authorizes removing
       // our own presence row; without it there is nothing to send.
@@ -824,11 +681,6 @@ export function usePaintingSession(
 
     return () => {
       window.removeEventListener("pagehide", handlePageHide);
-      // Clean up any pending live stroke updates
-      if (liveStrokeUpdateRef.current) {
-        clearTimeout(liveStrokeUpdateRef.current);
-        liveStrokeUpdateRef.current = null;
-      }
       if (!currentSessionId || !editorSessionsRef.current.has(currentSessionId)) return;
       const runLeave = () => {
         pendingLeaveRef.current = null;
@@ -842,16 +694,8 @@ export function usePaintingSession(
             guestId: currentViewerId ? undefined : getClientId(),
             guestKey: currentGuestKey,
             editKey: currentEditKey,
-          }).catch(() => {});
+          }).catch(() => undefined);
           setSelfPresence(currentSessionId, null);
-        }
-        if (currentViewerId) {
-          void removeViewerState({
-            sessionId: currentSessionId,
-            viewerId: currentViewerId,
-            guestKey: currentGuestKey,
-            editKey: currentEditKey,
-          }).catch(() => {});
         }
       };
       const previous = pendingLeaveRef.current;
@@ -862,7 +706,7 @@ export function usePaintingSession(
       }
       pendingLeaveRef.current = { key: leaveKey, timer: setTimeout(runLeave, 0), run: runLeave };
     };
-  }, [sessionId, leaveSession, removeViewerState, currentUser.id]);
+  }, [sessionId, leaveSession, currentUser.id]);
 
   // Reuse unchanged stroke objects across query updates so identity-keyed
   // render caches (StrokePath memo, WeakMap path cache) keep hitting.
@@ -874,28 +718,28 @@ export function usePaintingSession(
 
   // Memoized strokes with pre-sorted order and metadata for O(1) access
   const { memoizedStrokes, lastStrokeInfo } = useMemo(() => {
-    const strokes = stableStrokes;
-    if (!strokes || strokes.length === 0) {
+    const list = stableStrokes;
+    if (!list || list.length === 0) {
       return { memoizedStrokes: EMPTY_STROKES, lastStrokeInfo: null };
     }
-    
+
     // Check if strokes are already sorted to avoid unnecessary sorting
-    let sorted = strokes;
+    let sorted = list;
     let needsSort = false;
-    
-    for (let i = 1; i < strokes.length; i++) {
-      if (strokes[i].strokeOrder < strokes[i - 1].strokeOrder) {
+
+    for (let i = 1; i < list.length; i++) {
+      if (list[i].strokeOrder < list[i - 1].strokeOrder) {
         needsSort = true;
         break;
       }
     }
-    
+
     if (needsSort) {
-      sorted = [...strokes].sort((a, b) => a.strokeOrder - b.strokeOrder);
+      sorted = [...list].sort((a, b) => a.strokeOrder - b.strokeOrder);
     }
-    
+
     const last = sorted[sorted.length - 1];
-    
+
     return {
       memoizedStrokes: sorted,
       lastStrokeInfo: {
@@ -904,10 +748,6 @@ export function usePaintingSession(
       }
     };
   }, [stableStrokes]);
-
-
-  // TODO: Implement a more direct catch-up query if getSessionStrokes proves insufficient
-  // For example, using api.strokes.getStrokesAfter with localLastAckedStrokeOrderRef.current
 
   return {
     // Data
@@ -920,7 +760,7 @@ export function usePaintingSession(
     strokes: memoizedStrokes,
     lastStrokeInfo,
     presence: presence ?? EMPTY_PRESENCE,
-    liveStrokes: liveStrokes ?? EMPTY_LIVE_STROKES,
+    liveStrokes: EMPTY_LIVE_STROKES,
     currentUser,
     selfPresenceId,
     undoRedoAvailability,
@@ -933,9 +773,7 @@ export function usePaintingSession(
     clearSession,
     undoLastStroke,
     redoLastStroke,
-    updateLiveStrokeForUser,
-    clearLiveStrokeForUser,
-    
+
     // State
     isLoading: sessionId !== null && sessionStatus === 'loading',
   };

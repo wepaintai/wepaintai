@@ -1,6 +1,7 @@
 import React from 'react'
 import { createFileRoute } from '@tanstack/react-router'
 import { GoogleSignInButton } from '../components/GoogleSignInButton'
+import { buildSafeCallbackURL } from '../lib/authProxy'
 
 export const Route = createFileRoute('/login')({
   validateSearch: (search: Record<string, unknown>): { redirect?: string } => ({
@@ -11,20 +12,12 @@ export const Route = createFileRoute('/login')({
 
 function LoginComponent() {
   const { redirect } = Route.useSearch()
-  // Only same-origin paths, so the param can't redirect off-site. Resolve the
-  // value against our origin and compare origins rather than string-matching
-  // prefixes (e.g. `/\evil.com` resolves to https://evil.com/).
-  const callbackURL = React.useMemo(() => {
-    if (!redirect || typeof window === 'undefined') return '/'
-    try {
-      const url = new URL(redirect, window.location.origin)
-      return url.origin === window.location.origin
-        ? url.pathname + url.search + url.hash
-        : '/'
-    } catch {
-      return '/'
-    }
-  }, [redirect])
+  // Only same-origin non-auth URLs with fragments stripped, so `redirect`
+  // can't bounce off-site, loop on /login, or leak #edit= secrets.
+  const callbackURL = React.useMemo(
+    () => buildSafeCallbackURL(redirect),
+    [redirect],
+  )
   return (
     <div className="min-h-screen flex items-center justify-center bg-neutral-950 py-12 px-4 sm:px-6 lg:px-8">
       <div className="w-full max-w-md bg-black/90 backdrop-blur-md border border-white/20 rounded-lg shadow-xl p-8">

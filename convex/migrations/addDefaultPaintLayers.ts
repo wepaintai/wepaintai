@@ -1,5 +1,4 @@
 import { internalMutation } from "../_generated/server";
-import { v } from "convex/values";
 
 /**
  * Migration to add default paint layers to existing sessions

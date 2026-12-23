@@ -1,5 +1,6 @@
 /**
- * Pure helpers for the /api/auth/* proxy (see `auth-server.ts`).
+ * Pure helpers for the /api/auth/* proxy (see `auth-server.ts`) and safe
+ * same-origin OAuth callback URL construction.
  *
  * Kept free of env/import side effects so they can be unit-tested.
  */
@@ -7,8 +8,6 @@
 /** Public hosts that front this app in production. */
 export const DEFAULT_TRUSTED_FORWARDED_HOSTS: readonly string[] = [
   'app.wepaint.ai',
-  'wepaint.ai',
-  'www.wepaint.ai',
 ]
 
 /** PR preview frontends and their auth hosts (see selfhost/preview). */
@@ -19,7 +18,20 @@ const TRUSTED_FORWARDED_HOST_PATTERNS: readonly RegExp[] = [
 
 const LOCAL_HOSTNAMES = new Set(['localhost', '127.0.0.1', '[::1]'])
 
-const HOST_SYNTAX = /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*|\[::1\])(?::(\d{1,5}))?$/
+const HOST_SYNTAX =
+  /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*|\[::1\])(?::(\d{1,5}))?$/
+
+const HOP_BY_HOP_HEADERS: readonly string[] = [
+  'transfer-encoding',
+  'content-length',
+  'connection',
+  'keep-alive',
+  'proxy-connection',
+  'te',
+  'trailer',
+  'upgrade',
+  'forwarded',
+]
 
 export type TrustedHostOptions = {
   /** Extra hosts (`host` or `host:port`) taken from runtime configuration. */
@@ -129,6 +141,63 @@ export function resolveForwardedOrigin(
   return { host, proto }
 }
 
+/**
+ * Build an absolute same-origin OAuth callback URL.
+ *
+ * - Rejects cross-origin targets, protocol-relative URLs, and malformed URLs.
+ * - Strips the `#` fragment (so `#edit=<token>` can never leak through OAuth).
+ * - Strips any case-insensitive `edit` or stale `error` query parameters.
+ * - Disallows redirecting back to `/login`, `/sign-up`, or `/api/auth/*` to
+ *   prevent auth redirect loops.
+ */
+export function buildSafeCallbackURL(
+  candidate?: string | null,
+  origin?: string,
+): string {
+  const baseOrigin =
+    origin ?? (typeof window !== 'undefined' ? window.location.origin : '')
+  if (!baseOrigin) return '/'
+
+  let normalizedOrigin: string
+  try {
+    normalizedOrigin = new URL(baseOrigin).origin
+  } catch {
+    return '/'
+  }
+
+  const fallback = `${normalizedOrigin}/`
+  if (!candidate) return fallback
+
+  try {
+    const parsed = new URL(candidate, normalizedOrigin)
+    if (parsed.origin !== normalizedOrigin) return fallback
+
+    const lowerPath = parsed.pathname.toLowerCase()
+    if (
+      lowerPath === '/login' ||
+      lowerPath.startsWith('/login/') ||
+      lowerPath === '/sign-up' ||
+      lowerPath.startsWith('/sign-up/') ||
+      lowerPath === '/api/auth' ||
+      lowerPath.startsWith('/api/auth/')
+    ) {
+      return fallback
+    }
+
+    parsed.hash = ''
+    for (const key of [...parsed.searchParams.keys()]) {
+      const lowerKey = key.toLowerCase()
+      if (lowerKey === 'edit' || lowerKey === 'error') {
+        parsed.searchParams.delete(key)
+      }
+    }
+
+    return parsed.toString()
+  } catch {
+    return fallback
+  }
+}
+
 export class BodyTooLargeError extends Error {
   constructor() {
     super('Payload Too Large')
@@ -136,14 +205,23 @@ export class BodyTooLargeError extends Error {
   }
 }
 
+export class BodyReadTimeoutError extends Error {
+  constructor() {
+    super('Request Timeout')
+    this.name = 'BodyReadTimeoutError'
+  }
+}
+
 /**
  * Read a request body into memory, aborting as soon as more than `maxBytes`
- * have arrived. Works whether or not `content-length` is present (chunked
- * uploads) and never buffers more than `maxBytes` + one chunk.
+ * have arrived or reading exceeds `timeoutMs`. Works whether or not
+ * `content-length` is present (chunked uploads) and never buffers more than
+ * `maxBytes` + one chunk.
  */
 export async function readBodyWithLimit(
   request: Request,
   maxBytes: number,
+  timeoutMs?: number,
 ): Promise<Uint8Array<ArrayBuffer>> {
   const contentLength = request.headers.get('content-length')
   if (contentLength !== null && Number(contentLength) > maxBytes) {
@@ -155,15 +233,40 @@ export async function readBodyWithLimit(
   const reader = request.body.getReader()
   const chunks: Uint8Array[] = []
   let total = 0
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    total += value.byteLength
-    if (total > maxBytes) {
-      await reader.cancel().catch(() => {})
-      throw new BodyTooLargeError()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let timedOut = false
+
+  const timeoutPromise =
+    timeoutMs !== undefined && timeoutMs > 0
+      ? new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            timedOut = true
+            void reader.cancel().catch(() => {})
+            reject(new BodyReadTimeoutError())
+          }, timeoutMs)
+        })
+      : null
+
+  try {
+    for (;;) {
+      const readPromise = reader.read()
+      if (timeoutPromise) {
+        readPromise.catch(() => {})
+      }
+      const { done, value } = timeoutPromise
+        ? await Promise.race([readPromise, timeoutPromise])
+        : await readPromise
+      if (timedOut) throw new BodyReadTimeoutError()
+      if (done) break
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {})
+        throw new BodyTooLargeError()
+      }
+      chunks.push(value)
     }
-    chunks.push(value)
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
   }
 
   const body = new Uint8Array(total)
@@ -180,11 +283,32 @@ export type AuthProxyConfig = {
   trustedHosts?: TrustedHostOptions
   maxBodyBytes?: number
   timeoutMs?: number
+  bodyTimeoutMs?: number
   fetchImpl?: typeof fetch
 }
 
 export const MAX_AUTH_PROXY_BODY_BYTES = 1_048_576 // 1 MiB
 export const AUTH_PROXY_TIMEOUT_MS = 15_000
+export const AUTH_PROXY_BODY_TIMEOUT_MS = 10_000
+
+function isValidAuthProxyPath(pathname: string): boolean {
+  if (pathname !== '/api/auth' && !pathname.startsWith('/api/auth/')) {
+    return false
+  }
+  if (/%2f|%5c|\\/i.test(pathname)) {
+    return false
+  }
+  return true
+}
+
+function isTimeoutError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'name' in error &&
+    (error as { name: unknown }).name === 'TimeoutError'
+  )
+}
 
 /**
  * Proxy /api/auth/* to the Convex HTTP actions deployment.
@@ -200,17 +324,33 @@ export function createAuthProxyHandler(config: AuthProxyConfig) {
   const siteHost = new URL(siteUrl).host
   const maxBodyBytes = config.maxBodyBytes ?? MAX_AUTH_PROXY_BODY_BYTES
   const timeoutMs = config.timeoutMs ?? AUTH_PROXY_TIMEOUT_MS
+  const bodyTimeoutMs = config.bodyTimeoutMs ?? Math.min(timeoutMs, AUTH_PROXY_BODY_TIMEOUT_MS)
   const doFetch = config.fetchImpl ?? fetch
 
   return async function authProxyHandler(request: Request): Promise<Response> {
     const requestUrl = new URL(request.url)
+    if (!isValidAuthProxyPath(requestUrl.pathname)) {
+      return new Response('Bad Request', { status: 400 })
+    }
+
     const target = `${siteUrl}${requestUrl.pathname}${requestUrl.search}`
     const { host, proto } = resolveForwardedOrigin(request, config.trustedHosts)
 
     const headers = new Headers(request.headers)
-    headers.delete('transfer-encoding')
-    headers.delete('content-length')
-    headers.delete('connection')
+    // Strip headers listed in Connection (ignoring malformed tokens that would
+    // throw TypeError in Headers.delete) as well as standard hop-by-hop headers.
+    const connectionTokens = headers.get('connection')
+    if (connectionTokens) {
+      for (const token of connectionTokens.split(',')) {
+        const headerName = token.trim().toLowerCase()
+        if (headerName && /^[!#$%&'*+\-.^_`|~0-9a-z]+$/.test(headerName)) {
+          headers.delete(headerName)
+        }
+      }
+    }
+    for (const headerName of HOP_BY_HOP_HEADERS) {
+      headers.delete(headerName)
+    }
     headers.set('accept-encoding', 'identity')
     headers.set('host', siteHost)
     headers.set('x-forwarded-host', host)
@@ -221,21 +361,31 @@ export function createAuthProxyHandler(config: AuthProxyConfig) {
     let body: Uint8Array<ArrayBuffer> | undefined
     if (request.method !== 'GET' && request.method !== 'HEAD') {
       try {
-        body = await readBodyWithLimit(request, maxBodyBytes)
+        body = await readBodyWithLimit(request, maxBodyBytes, bodyTimeoutMs)
       } catch (error) {
         if (error instanceof BodyTooLargeError) {
           return new Response('Payload Too Large', { status: 413 })
+        }
+        if (error instanceof BodyReadTimeoutError) {
+          return new Response('Request Timeout', { status: 408 })
         }
         throw error
       }
     }
 
-    return doFetch(target, {
-      method: request.method,
-      headers,
-      redirect: 'manual',
-      body,
-      signal: AbortSignal.timeout(timeoutMs),
-    })
+    try {
+      return await doFetch(target, {
+        method: request.method,
+        headers,
+        redirect: 'manual',
+        body,
+        signal: AbortSignal.timeout(timeoutMs),
+      })
+    } catch (error) {
+      if (isTimeoutError(error)) {
+        return new Response('Gateway Timeout', { status: 504 })
+      }
+      return new Response('Bad Gateway', { status: 502 })
+    }
   }
 }

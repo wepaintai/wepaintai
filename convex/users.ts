@@ -14,19 +14,25 @@ export async function getUserByAuthId(
     .first();
 }
 
-/** Create an app user row with the welcome token grant. */
+/** Create an app user row with the welcome token grant (idempotent by authId). */
 export async function createUserWithWelcomeTokens(
   ctx: GenericMutationCtx<DataModel>,
   args: { authId: string; email?: string; name?: string },
 ): Promise<Id<"users">> {
+  const existing = await getUserByAuthId(ctx, args.authId);
+  if (existing) {
+    return existing._id;
+  }
+
+  const now = Date.now();
   const userId = await ctx.db.insert("users", {
     authId: args.authId,
     email: args.email,
     name: args.name || args.email?.split("@")[0] || "User",
     tokens: INITIAL_TOKENS,
     lifetimeTokensUsed: 0,
-    createdAt: Date.now(),
-    updatedAt: Date.now(),
+    createdAt: now,
+    updatedAt: now,
   });
 
   await ctx.db.insert("tokenTransactions", {
@@ -35,7 +41,7 @@ export async function createUserWithWelcomeTokens(
     amount: INITIAL_TOKENS,
     balance: INITIAL_TOKENS,
     description: "Welcome bonus - 10 free tokens",
-    createdAt: Date.now(),
+    createdAt: now,
   });
 
   return userId;

@@ -11,13 +11,20 @@ function createTestBackend() {
 }
 
 function makePngBytes(width: number, height: number): Uint8Array<ArrayBuffer> {
-  const bytes = new Uint8Array(new ArrayBuffer(32))
+  const bytes = new Uint8Array(new ArrayBuffer(128))
   bytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0)
   bytes.set([0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52], 8)
   const view = new DataView(bytes.buffer)
   view.setUint32(16, width, false)
   view.setUint32(20, height, false)
   return bytes
+}
+
+function makePngDataUrl(width = 64, height = 64): string {
+  const bytes = makePngBytes(width, height)
+  let binary = ''
+  for (const byte of bytes) binary += String.fromCharCode(byte)
+  return `data:image/png;base64,${btoa(binary)}`
 }
 
 async function addSecondLayer(fixture: { t: ReturnType<typeof createTestBackend>; sessionId: Id<'paintingSessions'> }) {
@@ -218,12 +225,9 @@ async function expectEveryWriteDenied(
       sourceLayerId: otherLayerId, targetLayerId: layerId, ...keys,
     })],
     ['paintLayers.ensureDefaultPaintLayer', () => caller.mutation(api.paintLayers.ensureDefaultPaintLayer, { sessionId, ...keys })],
-    ['paintLayer.updatePaintLayerOrder', () => caller.mutation(api.paintLayer.updatePaintLayerOrder, { sessionId, newLayerOrder: 1, ...keys })],
-    ['paintLayer.updatePaintLayerVisibility', () => caller.mutation(api.paintLayer.updatePaintLayerVisibility, { sessionId, visible: false, ...keys })],
-    ['paintLayer.normalizeLayerOrders', () => caller.mutation(api.paintLayer.normalizeLayerOrders, { sessionId, ...keys })],
     ['layers.reorderLayer', () => caller.mutation(api.layers.reorderLayer, { sessionId, layerId, newOrder: 2, ...keys })],
     ['paintingSessions.updateSessionThumbnail', () => caller.mutation(api.paintingSessions.updateSessionThumbnail, {
-      sessionId, thumbnailUrl: 'https://cdn.example.com/vandal.png', ...keys,
+      sessionId, thumbnailUrl: 'data:image/png;base64,AAAA', ...keys,
     })],
     ['paintingSessions.addAIPrompt', () => caller.mutation(api.paintingSessions.addAIPrompt, { sessionId, prompt: 'vandal', ...keys })],
     ['viewerAcks.upsertViewerState', () => caller.mutation(api.viewerAcks.upsertViewerState, {
@@ -232,15 +236,18 @@ async function expectEveryWriteDenied(
     ['viewerAcks.removeViewerState', () => caller.mutation(api.viewerAcks.removeViewerState, { sessionId, viewerId: 'vandal-viewer', ...keys })],
     ['webrtc.joinP2PSession', () => caller.mutation(api.webrtc.joinP2PSession, { sessionId, peerId: 'vandal-peer', ...keys })],
     ['webrtc.sendSignal', () => caller.mutation(api.webrtc.sendSignal, {
-      sessionId, fromPeerId: 'vandal-peer', toPeerId: 'owner-peer', type: 'offer', data: { sdp: 'x' }, ...keys,
+      sessionId, fromPeerId: 'vandal-peer', toPeerId: 'owner-peer', type: 'offer', data: { type: 'offer' as const, sdp: 'v=0' }, ...keys,
     })],
-    ['webrtc.getSignals', () => caller.query(api.webrtc.getSignals, { sessionId, peerId: 'owner-peer', ...keys })],
     ['webrtc.deleteSignals', () => caller.mutation(api.webrtc.deleteSignals, { sessionId, peerId: 'owner-peer', signalIds: [], ...keys })],
     ['webrtc.leaveP2PSession', () => caller.mutation(api.webrtc.leaveP2PSession, { sessionId, peerId: 'owner-peer', ...keys })],
   ]
   for (const [name, run] of denied) {
     await expect(run(), name).rejects.toThrow('Unauthorized')
   }
+  // Reactive WebRTC signal query returns [] cleanly on unauthorized access
+  expect(
+    await caller.query(api.webrtc.getSignals, { sessionId, peerId: 'owner-peer', ...keys }),
+  ).toEqual([])
   // Presence is best-effort: a non-editor's update is ignored, never written
   expect(
     await caller.mutation(api.presence.updatePresence, {
@@ -853,7 +860,7 @@ describe('AUD-005 public read-only viewing and secret edit links', () => {
         fromPeerId: 'owner-peer',
         toPeerId: 'collab-peer',
         type: 'offer',
-        data: { sdp: 'secret-sdp' },
+        data: { type: 'offer', sdp: 'secret-sdp' },
         timestamp: Date.now(),
       })
     })
@@ -932,7 +939,9 @@ describe('AUD-005 public read-only viewing and secret edit links', () => {
   })
 
   test('rotating or revoking the edit link evicts collaborator presence, live strokes and signals at once', async () => {
-    const { t, ownerId, sessionId, asOwner, asViewer } = await seedSharingFixture({ isPublic: true })
+    const { t, ownerId, viewerId, sessionId, asOwner, asViewer } = await seedSharingFixture({
+      isPublic: true,
+    })
     const presenceArgs = {
       userColor: '#123', userName: 'x', cursorX: 1, cursorY: 1, isDrawing: false, currentTool: 'brush',
     }
@@ -946,8 +955,13 @@ describe('AUD-005 public read-only viewing and secret edit links', () => {
       await asViewer.mutation(api.presence.updatePresence, { sessionId, editKey, ...presenceArgs })
       await asViewer.mutation(api.liveStrokes.updateLiveStroke, { sessionId, editKey, ...liveArgs })
       await t.mutation(api.presence.updatePresence, { sessionId, guestId: 'anon-collab', editKey, ...presenceArgs })
-      await t.mutation(api.webrtc.sendSignal, {
-        sessionId, fromPeerId: 'collab', toPeerId: 'owner', type: 'offer', data: {}, editKey,
+      await asViewer.mutation(api.webrtc.sendSignal, {
+        sessionId,
+        fromPeerId: String(viewerId),
+        toPeerId: String(ownerId),
+        type: 'offer',
+        data: { type: 'offer', sdp: 'v=0' },
+        editKey,
       })
       const editorsBefore = await asOwner.query(api.presence.getSessionPresence, { sessionId })
       expect(editorsBefore).toHaveLength(3)
@@ -1034,7 +1048,7 @@ describe('AUD-005 public read-only viewing and secret edit links', () => {
 
     const editKey = await asOwner.mutation(api.paintingSessions.enableEditLink, { sessionId })
 
-    const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])
+    const pngBytes = makePngBytes(64, 64)
     vi.stubGlobal(
       'fetch',
       vi
@@ -1053,7 +1067,7 @@ describe('AUD-005 public read-only viewing and secret edit links', () => {
 
     const result = await asViewer.action(api.backgroundRemoval.removeBackground, {
       sessionId,
-      imageData: 'data:image/png;base64,' + 'A'.repeat(200),
+      imageData: makePngDataUrl(64, 64),
       editKey,
     })
     expect(result.success).toBe(true)

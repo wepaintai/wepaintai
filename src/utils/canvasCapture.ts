@@ -4,6 +4,8 @@ export interface CanvasCaptureResult {
   dataUrl: string
   width: number
   height: number
+  /** Optional blankness indicator computed on the raster canvas before encoding. */
+  isBlank?: boolean
 }
 
 interface CapturePresetConfig {

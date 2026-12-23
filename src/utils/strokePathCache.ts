@@ -21,6 +21,7 @@ export interface StrokeOptions {
   endTaper: number
   endCap: boolean
   last?: boolean
+  simulatePressure?: boolean
 }
 
 export interface RainbowSegment {
@@ -91,14 +92,28 @@ function getBrushPath(points: readonly StrokePoint[], options: FreehandOptions):
   return getSvgPathFromStroke(getStrokeOutlinePoints(samples, options))
 }
 
+const easingIds = new WeakMap<(t: number) => number, number>()
+let nextEasingId = 1
+
+function getEasingId(easing: (t: number) => number): number {
+  let id = easingIds.get(easing)
+  if (id === undefined) {
+    id = nextEasingId++
+    easingIds.set(easing, id)
+  }
+  return id
+}
+
 function buildOptionsKey(options: StrokeOptions): string {
-  return `${options.size}|${options.smoothing}|${options.thinning}|${options.streamline}|${options.startTaper}|${options.startCap ? 1 : 0}|${options.endTaper}|${options.endCap ? 1 : 0}|${options.last === false ? 0 : 1}`
+  const easingId = getEasingId(options.easing)
+  const simulatePressure = options.simulatePressure === false ? 0 : 1
+  return `${options.size}|${options.smoothing}|${options.thinning}|${options.streamline}|${easingId}|${simulatePressure}|${options.startTaper}|${options.startCap ? 1 : 0}|${options.endTaper}|${options.endCap ? 1 : 0}|${options.last === false ? 0 : 1}`
 }
 
 // WeakMap keyed by the immutable `points` array reference so entries are
 // automatically garbage-collected whenever strokes are removed or replaced.
 const solidPathCache = new WeakMap<readonly StrokePoint[], Map<string, string>>()
-const rainbowSegmentsCache = new WeakMap<readonly StrokePoint[], Map<number, RainbowSegment[]>>()
+const rainbowSegmentsCache = new WeakMap<readonly StrokePoint[], Map<string, RainbowSegment[]>>()
 
 /**
  * Compute (and memoize by `points` reference + options) the SVG path string
@@ -129,6 +144,7 @@ export function getCachedStrokePath(
     thinning: options.thinning,
     streamline: options.streamline,
     easing: options.easing,
+    simulatePressure: options.simulatePressure !== false,
     start: {
       taper: options.startTaper,
       cap: options.startCap,
@@ -166,12 +182,15 @@ export function getCachedRainbowSegments(
   points: readonly StrokePoint[],
   size: number,
   cacheable: boolean = true,
+  simulatePressure?: boolean,
 ): RainbowSegment[] {
   if (points.length < 2) return []
 
+  const cacheKey = `${size}|${simulatePressure === false ? 0 : 1}`
+
   if (cacheable) {
     const bySize = rainbowSegmentsCache.get(points)
-    const hit = bySize?.get(size)
+    const hit = bySize?.get(cacheKey)
     if (hit !== undefined) {
       return hit
     }
@@ -202,13 +221,14 @@ export function getCachedRainbowSegments(
           thinning: 0.2,
           streamline: 0.4,
           easing: IDENTITY_EASING,
+          simulatePressure: simulatePressure !== false,
           start: { taper: 0, cap: true },
           end: { taper: 0, cap: true },
           last: i === points.length - 1,
         })
         if (pathData) {
           segments.push({
-            keyOffset: segmentStartIdx,
+            keyOffset: segments.length,
             pathData,
             color,
           })
@@ -229,7 +249,7 @@ export function getCachedRainbowSegments(
     if (bySize.size > 8) {
       bySize.clear()
     }
-    bySize.set(size, segments)
+    bySize.set(cacheKey, segments)
   }
 
   return segments

@@ -2,12 +2,20 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 
 const mutation = vi.fn()
 const query = vi.fn()
+let wsConnected = true
+let connectionListeners = new Set<(state: { isWebSocketConnected: boolean }) => void>()
 
 vi.mock('./convex', () => ({
   convexHigh: {
     mutation: (...args: unknown[]) => mutation(...args),
     query: (...args: unknown[]) => query(...args),
-    connectionState: () => ({ isWebSocketConnected: true }),
+    connectionState: () => ({ isWebSocketConnected: wsConnected }),
+    subscribeToConnectionState: (cb: (state: { isWebSocketConnected: boolean }) => void) => {
+      connectionListeners.add(cb)
+      return () => {
+        connectionListeners.delete(cb)
+      }
+    },
   },
 }))
 
@@ -29,6 +37,7 @@ function strokeArgs(extra: Record<string, unknown> = {}) {
 
 let local: Map<string, string>
 let sessionStore: Map<string, string>
+let windowListeners: Map<string, Set<() => void>>
 
 function storage(map: Map<string, string>) {
   return {
@@ -49,7 +58,24 @@ async function load() {
 beforeEach(() => {
   local = new Map()
   sessionStore = new Map()
-  vi.stubGlobal('window', { localStorage: storage(local), sessionStorage: storage(sessionStore) })
+  windowListeners = new Map()
+  wsConnected = true
+  connectionListeners = new Set()
+  vi.stubGlobal('window', {
+    localStorage: storage(local),
+    sessionStorage: storage(sessionStore),
+    addEventListener: (event: string, cb: () => void) => {
+      let set = windowListeners.get(event)
+      if (!set) {
+        set = new Set()
+        windowListeners.set(event, set)
+      }
+      set.add(cb)
+    },
+    removeEventListener: (event: string, cb: () => void) => {
+      windowListeners.get(event)?.delete(cb)
+    },
+  })
   mutation.mockReset()
   query.mockReset()
 })
@@ -167,5 +193,95 @@ describe('stroke replay queue and edit links', () => {
     expect(await queued).toBeUndefined()
     expect(query).not.toHaveBeenCalled()
     expect(sync.getSyncStatus()).toMatchObject({ status: 'ok', droppedForAccessCount: 1 })
+  })
+
+  test('strips userId from queued and replayed addStroke payloads', async () => {
+    const { sync } = await load()
+    const pending = sync.reportSyncFailure(
+      new Error('Connection lost'),
+      strokeArgs({ userId: 'stale-user-id' }),
+    )
+    const persisted = local.get(STORAGE_KEY) ?? ''
+    expect(persisted).not.toContain('stale-user-id')
+    expect(persisted).not.toContain('userId')
+
+    mutation.mockResolvedValueOnce('replayed-id')
+    expect(await sync.retrySync()).toBe(true)
+    expect(mutation.mock.calls[0][1]).not.toHaveProperty('userId')
+    expect(await pending).toBe('replayed-id')
+  })
+
+  test('concurrent dropEditLinkStrokes during retrySync does not leave a stuck error banner', async () => {
+    const { sync, keys } = await load()
+    keys.setEditKey(SESSION, EDIT_KEY)
+
+    let rejectInFlight!: (err: Error) => void
+    mutation.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectInFlight = reject
+        }),
+    )
+
+    const queued = sync.reportSyncFailure(new Error('Unauthorized'), strokeArgs({ editKey: EDIT_KEY }))
+    const retryPromise = sync.retrySync()
+
+    // While the replay mutation is in flight, revocation drops the edit-link stroke
+    keys.removeEditKey(SESSION)
+    expect(sync.dropEditLinkStrokes(SESSION)).toBe(1)
+    expect(sync.getSyncStatus()).toMatchObject({ status: 'ok', droppedForAccessCount: 1 })
+
+    // Now the in-flight mutation rejects — must NOT flip status back to 'error'
+    rejectInFlight(new Error('Unauthorized'))
+    expect(await retryPromise).toBe(true)
+    expect(await queued).toBeUndefined()
+    expect(sync.getSyncStatus()).toMatchObject({ status: 'ok', droppedForAccessCount: 1 })
+  })
+
+  test('poisons Unauthorized strokes when caller is verified authenticated so later strokes are not jammed', async () => {
+    const { sync } = await load()
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    query.mockResolvedValue({ _id: 'verified-user' })
+
+    const denied = sync.reportSyncFailure(new Error('Unauthorized'), strokeArgs({ sessionId: 'other-private' }))
+    const valid = sync.enqueueStroke(strokeArgs({ sessionId: 'my-session' }))
+
+    mutation
+      .mockRejectedValueOnce(new Error('Unauthorized'))
+      .mockRejectedValueOnce(new Error('Unauthorized'))
+      .mockRejectedValueOnce(new Error('Unauthorized'))
+      .mockResolvedValueOnce('valid-stroke-id')
+
+    expect(await sync.retrySync()).toBe(false)
+    expect(await sync.retrySync()).toBe(false)
+    expect(await sync.retrySync()).toBe(true)
+
+    expect(await denied).toBeUndefined()
+    expect(await valid).toBe('valid-stroke-id')
+    expect(sync.hasPendingStrokes()).toBe(false)
+    expect(sync.getSyncStatus().status).toBe('ok')
+    errorSpy.mockRestore()
+  })
+
+  test('auto-replays queued strokes on WebSocket reconnect (false -> true) and window online', async () => {
+    const { sync } = await load()
+
+    // WebSocket disconnect -> enqueue -> WebSocket reconnect triggers auto-replay
+    wsConnected = false
+    connectionListeners.forEach((cb) => cb({ isWebSocketConnected: false }))
+    const first = sync.reportSyncFailure(new Error('Network down'), strokeArgs())
+    mutation.mockResolvedValueOnce('ws-replayed-id')
+
+    wsConnected = true
+    connectionListeners.forEach((cb) => cb({ isWebSocketConnected: true }))
+    expect(await first).toBe('ws-replayed-id')
+    expect(sync.getSyncStatus().status).toBe('ok')
+
+    // Browser 'online' event triggers auto-replay too
+    const second = sync.reportSyncFailure(new Error('Offline'), strokeArgs())
+    mutation.mockResolvedValueOnce('online-replayed-id')
+    windowListeners.get('online')?.forEach((cb) => cb())
+    expect(await second).toBe('online-replayed-id')
+    expect(sync.getSyncStatus().status).toBe('ok')
   })
 })

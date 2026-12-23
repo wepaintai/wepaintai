@@ -43,10 +43,20 @@ import {
 import { assertCanModifySession } from "./sessionAuth";
 import { debitUserForOperation, refundUserForOperation, tokenOperationValidator } from "./tokens";
 import { getTokenCost, isPromptTooLong, MAX_PROMPT_LENGTH, type TokenOperationType } from "./tokenPolicy";
+import { sanitizeErrorMessage } from "./replicate";
+
+// Maximum number of concurrent non-stale pending/processing AI operations per user.
+export const MAX_ACTIVE_OPERATIONS_PER_USER = 3;
 
 /** User-facing message for a beginOperation refusal (shared by AI actions). */
 export function beginErrorMessage(
-  status: "not_found" | "unauthenticated" | "unauthorized" | "insufficient_tokens" | "prompt_too_long",
+  status:
+    | "not_found"
+    | "unauthenticated"
+    | "unauthorized"
+    | "insufficient_tokens"
+    | "prompt_too_long"
+    | "too_many_active",
 ): string {
   switch (status) {
     case "not_found":
@@ -59,6 +69,8 @@ export function beginErrorMessage(
       return "Insufficient tokens. Please purchase more tokens to continue.";
     case "prompt_too_long":
       return `Prompt is too long (max ${MAX_PROMPT_LENGTH} characters).`;
+    case "too_many_active":
+      return "Too many AI operations are already in progress. Please wait for one to finish.";
   }
 }
 
@@ -184,6 +196,9 @@ export const refundOperation = internalMutation({
   handler: async (ctx, args) => {
     const row = await loadOperationRow(ctx, args.operationType, args.operationId);
     if (!row) return { refunded: false };
+    if (row.status === "completed" || row.status === "failed_billed") {
+      return { refunded: false };
+    }
     return await refundOperationRow(ctx, args.operationType, row, args.reason);
   },
 });
@@ -268,6 +283,7 @@ export const beginOperation = internalMutation({
         v.literal("unauthorized"),
         v.literal("insufficient_tokens"),
         v.literal("prompt_too_long"),
+        v.literal("too_many_active"),
       ),
     }),
   ),
@@ -299,6 +315,55 @@ export const beginOperation = internalMutation({
     }
 
     const createdAt = Date.now();
+    const activeSince = createdAt - STALE_OPERATION_TIMEOUT_MS;
+    const activeBatches = await Promise.all([
+      ctx.db
+        .query("aiGenerations")
+        .withIndex("by_user_status_created", (q) =>
+          q.eq("userId", identity.subject).eq("status", "pending").gte("createdAt", activeSince),
+        )
+        .order("desc")
+        .take(MAX_ACTIVE_OPERATIONS_PER_USER),
+      ctx.db
+        .query("aiGenerations")
+        .withIndex("by_user_status_created", (q) =>
+          q.eq("userId", identity.subject).eq("status", "processing").gte("createdAt", activeSince),
+        )
+        .order("desc")
+        .take(MAX_ACTIVE_OPERATIONS_PER_USER),
+      ctx.db
+        .query("imageMerges")
+        .withIndex("by_user_status_created", (q) =>
+          q.eq("userId", identity.subject).eq("status", "pending").gte("createdAt", activeSince),
+        )
+        .order("desc")
+        .take(MAX_ACTIVE_OPERATIONS_PER_USER),
+      ctx.db
+        .query("imageMerges")
+        .withIndex("by_user_status_created", (q) =>
+          q.eq("userId", identity.subject).eq("status", "processing").gte("createdAt", activeSince),
+        )
+        .order("desc")
+        .take(MAX_ACTIVE_OPERATIONS_PER_USER),
+      ctx.db
+        .query("backgroundRemovals")
+        .withIndex("by_user_status_created", (q) =>
+          q.eq("userId", identity.subject).eq("status", "pending").gte("createdAt", activeSince),
+        )
+        .order("desc")
+        .take(MAX_ACTIVE_OPERATIONS_PER_USER),
+      ctx.db
+        .query("backgroundRemovals")
+        .withIndex("by_user_status_created", (q) =>
+          q.eq("userId", identity.subject).eq("status", "processing").gte("createdAt", activeSince),
+        )
+        .order("desc")
+        .take(MAX_ACTIVE_OPERATIONS_PER_USER),
+    ]);
+    const activeForUser = activeBatches.reduce((sum, batch) => sum + batch.length, 0);
+    if (activeForUser >= MAX_ACTIVE_OPERATIONS_PER_USER) {
+      return { status: "too_many_active" as const };
+    }
     let operationId: Id<"aiGenerations"> | Id<"imageMerges"> | Id<"backgroundRemovals">;
     if (op.type === "ai-generation") {
       operationId = await ctx.db.insert("aiGenerations", {
@@ -493,6 +558,7 @@ export const cleanupStaleOperations = internalMutation({
   returns: v.object({ refunded: v.number(), billed: v.number() }),
   handler: async (ctx) => {
     const cutoff = Date.now() - STALE_OPERATION_TIMEOUT_MS;
+    let remaining = STALE_OPERATIONS_BATCH_SIZE;
     let refunded = 0;
     let billed = 0;
     let more = false;
@@ -504,17 +570,53 @@ export const cleanupStaleOperations = internalMutation({
     ] as const;
 
     for (const [table, operationType] of tables) {
+      if (remaining <= 0) {
+        more = true;
+        break;
+      }
       for (const status of ["pending", "processing"] as const) {
+        if (remaining <= 0) {
+          more = true;
+          break;
+        }
         const rows: OperationRow[] = await ctx.db
           .query(table)
           .withIndex("by_status_created", (q) => q.eq("status", status).lt("createdAt", cutoff))
-          .take(STALE_OPERATIONS_BATCH_SIZE);
-        if (rows.length === STALE_OPERATIONS_BATCH_SIZE) more = true;
+          .take(remaining + 1);
+        if (rows.length > remaining) {
+          more = true;
+        }
+        const batch = rows.slice(0, remaining);
         const outcome: FailOutcome = status === "pending" ? "refund" : "billed";
-        for (const row of rows) {
-          const result = await failOperationRow(ctx, operationType, row, outcome, STALE_OPERATION_ERROR);
-          if (result.status === "failed") refunded += 1;
-          if (result.status === "failed_billed") billed += 1;
+        for (const row of batch) {
+          remaining -= 1;
+          try {
+            const result = await failOperationRow(
+              ctx,
+              operationType,
+              row,
+              outcome,
+              STALE_OPERATION_ERROR,
+            );
+            if (result.status === "failed") refunded += 1;
+            if (result.status === "failed_billed") billed += 1;
+          } catch (error) {
+            // Isolate corrupted user balances so one failing refund never
+            // aborts cleanup for other stale rows; mark terminal and release
+            // its snapshot so it cannot stall future sweeps.
+            console.error("[aiOperations] Failed to settle stale operation", {
+              operationType,
+              operationId: row._id,
+              message: sanitizeErrorMessage(error),
+            });
+            await ctx.db.patch(row._id, {
+              status: "failed_billed",
+              error: "Operation timed out (refund failed; manual review required)",
+              completedAt: Date.now(),
+            });
+            await releaseCanvasSnapshot(ctx, row);
+            billed += 1;
+          }
         }
       }
     }

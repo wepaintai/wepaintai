@@ -1,12 +1,12 @@
-import React, { useState, useEffect } from 'react';
-import type { ConnectionMode } from '../lib/webrtc/types';
-import { useP2PMetrics, useRemoteStrokes, type P2PLiveStore } from '../lib/webrtc/p2pLiveStore';
+import React, { useState } from 'react'
+import type { ConnectionMode } from '../lib/webrtc/types'
+import { useP2PMetrics, useRemoteStrokes, type P2PLiveStore } from '../lib/webrtc/p2pLiveStore'
 
 interface P2PDebugPanelProps {
-  isConnected: boolean;
-  connectionMode: ConnectionMode;
+  isConnected: boolean
+  connectionMode: ConnectionMode
   /** Subscribed here so live P2P traffic only re-renders this panel. */
-  liveStore: P2PLiveStore;
+  liveStore: P2PLiveStore
 }
 
 export function P2PDebugPanel({
@@ -14,58 +14,21 @@ export function P2PDebugPanel({
   connectionMode,
   liveStore,
 }: P2PDebugPanelProps) {
-  const metrics = useP2PMetrics(liveStore);
-  const remoteStrokesCount = useRemoteStrokes(liveStore).size;
-  const [isExpanded, setIsExpanded] = useState(false);
-  const [convexCallCount, setConvexCallCount] = useState(0);
-  const [p2pMessageCount, setP2PMessageCount] = useState(0);
-
-  // Monitor Convex calls
-  useEffect(() => {
-    const originalFetch = window.fetch;
-    let count = 0;
-    
-    // @ts-ignore
-    window.fetch = function(...args) {
-      if (args[0]?.toString?.().includes?.('convex')) {
-        count++;
-        setConvexCallCount(count);
-        
-        // Log mutation details
-        if (typeof args[1]?.body === 'string') {
-          try {
-            const body = JSON.parse(args[1].body);
-            if (body.path?.includes('updateLiveStroke')) {
-              console.warn('⚠️ CONVEX LIVE STROKE DETECTED - P2P may not be working!');
-            }
-          } catch (e) {}
-        }
-      }
-      return originalFetch.apply(this, args);
-    };
-
-    return () => {
-      // @ts-ignore
-      window.fetch = originalFetch;
-    };
-  }, []);
-
-  // Track P2P messages
-  useEffect(() => {
-    if (metrics) {
-      setP2PMessageCount(metrics.packetsSent + metrics.packetsReceived);
-    }
-  }, [metrics]);
+  const metrics = useP2PMetrics(liveStore)
+  const remoteStrokesCount = useRemoteStrokes(liveStore).size
+  const [isExpanded, setIsExpanded] = useState(false)
+  const p2pMessageCount = metrics ? metrics.packetsSent + metrics.packetsReceived : 0
 
   if (!isExpanded) {
     return (
       <button
+        type="button"
         onClick={() => setIsExpanded(true)}
         className="fixed bottom-20 right-4 bg-blue-600 text-white px-3 py-1 rounded text-xs hover:bg-blue-700"
       >
         P2P Debug
       </button>
-    );
+    )
   }
 
   return (
@@ -73,8 +36,10 @@ export function P2PDebugPanel({
       <div className="flex justify-between items-center mb-3">
         <h3 className="font-bold text-sm">P2P Debug Panel</h3>
         <button
+          type="button"
           onClick={() => setIsExpanded(false)}
           className="text-gray-500 hover:text-gray-700"
+          aria-label="Close P2P debug panel"
         >
           ✕
         </button>
@@ -101,12 +66,6 @@ export function P2PDebugPanel({
           <div className="flex justify-between">
             <span>P2P Messages:</span>
             <span className="font-mono text-green-600">{p2pMessageCount}</span>
-          </div>
-          <div className="flex justify-between">
-            <span>Convex Calls:</span>
-            <span className={`font-mono ${convexCallCount > 10 ? 'text-red-600' : 'text-gray-600'}`}>
-              {convexCallCount}
-            </span>
           </div>
           <div className="flex justify-between">
             <span>Remote Strokes:</span>
@@ -155,20 +114,14 @@ export function P2PDebugPanel({
               ✗ P2P Required - No connection established
             </div>
           )}
-          {convexCallCount > 5 && (
-            <div className="text-blue-600 mt-1">
-              ℹ Convex activity: {convexCallCount} calls (completed strokes only)
-            </div>
-          )}
         </div>
 
         {/* Instructions */}
         <div className="text-gray-500 text-xs pt-2">
           <p>• P2P messages should increase while painting</p>
-          <p>• Convex calls should stay low during painting</p>
-          <p>• Check console for detailed warnings</p>
+          <p>• Inspect Network tab for Convex activity</p>
         </div>
       </div>
     </div>
-  );
+  )
 }

@@ -39,14 +39,20 @@ export function DraggableWindow({
     onDragEndRef.current = onDragEnd
   }, [position, pos, onMove, onDragEnd])
 
+  const initX = initialPosition.x
+  const initY = initialPosition.y
   React.useEffect(() => {
     if (!position) {
-      setPos(initialPosition)
+      setPos({ x: initX, y: initY })
     }
-  }, [initialPosition.x, initialPosition.y, position])
+  }, [initX, initY, position])
 
   const startDrag = (e: React.MouseEvent | React.TouchEvent) => {
-    e.preventDefault()
+    // React touchstart listeners are passive; `touch-none` on the header
+    // prevents scrolling without triggering a passive-listener warning.
+    if (!('touches' in e)) {
+      e.preventDefault()
+    }
     const clientX = 'touches' in e ? e.touches[0].clientX : e.clientX
     const clientY = 'touches' in e ? e.touches[0].clientY : e.clientY
     const rect = ref.current?.getBoundingClientRect()
@@ -58,8 +64,11 @@ export function DraggableWindow({
   React.useEffect(() => {
     if (!isDragging) return
     const handleMove = (e: MouseEvent | TouchEvent) => {
-      const clientX = 'touches' in e ? e.touches[0].clientX : (e as MouseEvent).clientX
-      const clientY = 'touches' in e ? e.touches[0].clientY : (e as MouseEvent).clientY
+      if ('touches' in e) {
+        e.preventDefault()
+      }
+      const clientX = 'touches' in e ? e.touches[0].clientX : e.clientX
+      const clientY = 'touches' in e ? e.touches[0].clientY : e.clientY
       const newX = clientX - dragOffsetRef.current.x
       const newY = clientY - dragOffsetRef.current.y
       const maxX = window.innerWidth - (ref.current?.offsetWidth || width)
@@ -83,11 +92,13 @@ export function DraggableWindow({
     document.addEventListener('mouseup', handleEnd)
     document.addEventListener('touchmove', handleMove, { passive: false })
     document.addEventListener('touchend', handleEnd)
+    document.addEventListener('touchcancel', handleEnd)
     return () => {
       document.removeEventListener('mousemove', handleMove)
       document.removeEventListener('mouseup', handleEnd)
       document.removeEventListener('touchmove', handleMove)
       document.removeEventListener('touchend', handleEnd)
+      document.removeEventListener('touchcancel', handleEnd)
     }
   }, [isDragging, width])
 
@@ -101,23 +112,24 @@ export function DraggableWindow({
     >
       <div className="bg-black/90 backdrop-blur-md border border-white/20 overflow-hidden">
         <div
-          className={`flex items-center justify-between px-2 py-1.5 border-b border-white/20 ${
+          className={`flex items-center justify-between px-2 py-1.5 border-b border-white/20 touch-none ${
             isDragging ? 'cursor-grabbing' : 'cursor-grab'
           }`}
           onMouseDown={startDrag}
           onTouchStart={startDrag}
-          role="button"
-          aria-label={`Drag to move ${title}`}
         >
           <div className="text-xs font-medium text-white/80">{title}</div>
           <div className="flex items-center gap-1">
             {onDock && (
               <button
+                type="button"
+                onMouseDown={(e) => e.stopPropagation()}
+                onTouchStart={(e) => e.stopPropagation()}
                 onClick={(e) => {
                   e.stopPropagation()
                   onDock()
                 }}
-                className="p-0.5 hover:bg-white/20 rounded"
+                className="p-0.5 hover:bg-white/20 rounded text-white/80 hover:text-white"
                 aria-label="Dock back to toolbox"
                 title="Dock"
               >
@@ -127,11 +139,14 @@ export function DraggableWindow({
             )}
             {onClose && (
               <button
+                type="button"
+                onMouseDown={(e) => e.stopPropagation()}
+                onTouchStart={(e) => e.stopPropagation()}
                 onClick={(e) => {
                   e.stopPropagation()
                   onClose()
                 }}
-                className="p-0.5 hover:bg-white/20 rounded"
+                className="p-0.5 hover:bg-white/20 rounded text-white/80 hover:text-white leading-none"
                 aria-label="Close"
                 title="Close"
               >

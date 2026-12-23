@@ -11,6 +11,9 @@ import {
 
 /** Max rows a cleanup run deletes before rescheduling itself. */
 const CLEANUP_BATCH_SIZE = 200;
+const ACTIVE_PRESENCE_WINDOW_MS = 5 * 60 * 1000; // 5 minutes
+export const MAX_GUEST_ID_LENGTH = 128;
+export const MAX_SESSION_PRESENCE = 100;
 
 function generateLeaveToken(): string {
   const bytes = new Uint8Array(24);
@@ -50,6 +53,9 @@ async function resolvePresenceIdentity(
     }));
   } catch {
     return null;
+  }
+  if (args.guestId !== undefined && args.guestId.length > MAX_GUEST_ID_LENGTH) {
+    throw new Error(`guestId is too long (max ${MAX_GUEST_ID_LENGTH} characters)`);
   }
   if (user) return { userId: user._id };
   if (args.guestId) return { guestId: args.guestId };
@@ -110,6 +116,10 @@ export const updatePresence = mutation({
     const identity = await resolvePresenceIdentity(ctx, session, args);
     if (!identity) return null;
 
+    if (!Number.isFinite(args.cursorX) || !Number.isFinite(args.cursorY)) {
+      throw new Error("Cursor coordinates must be finite numbers");
+    }
+
     const now = Date.now();
     const userName = args.userName.slice(0, 100);
     const userColor = args.userColor.slice(0, 64);
@@ -145,6 +155,17 @@ export const updatePresence = mutation({
         leaveToken,
       });
       return { presenceId: existingPresence._id, leaveToken };
+    }
+
+    const activeCutoff = now - ACTIVE_PRESENCE_WINDOW_MS;
+    const activeRows = await ctx.db
+      .query("userPresence")
+      .withIndex("by_session_last_seen", (q) =>
+        q.eq("sessionId", args.sessionId).gt("lastSeen", activeCutoff)
+      )
+      .take(MAX_SESSION_PRESENCE);
+    if (activeRows.length >= MAX_SESSION_PRESENCE) {
+      return null;
     }
 
     const leaveToken = generateLeaveToken();
@@ -196,14 +217,15 @@ export const getSessionPresence = query({
     if (!(await canReadSession(ctx, session, args.guestKey, args.editKey))) {
       return [];
     }
-    const fiveMinutesAgo = Date.now() - 5 * 60 * 1000; // 5 minutes
+    const fiveMinutesAgo = Date.now() - ACTIVE_PRESENCE_WINDOW_MS;
 
     const rows = await ctx.db
       .query("userPresence")
       .withIndex("by_session_last_seen", (q) =>
         q.eq("sessionId", args.sessionId).gt("lastSeen", fiveMinutesAgo)
       )
-      .collect();
+      .order("desc")
+      .take(MAX_SESSION_PRESENCE);
     return rows.map((p) => ({
       _id: p._id,
       _creationTime: p._creationTime,
@@ -304,32 +326,6 @@ export const beaconLeave = internalMutation({
         : null;
     if (liveStroke) {
       await ctx.db.delete(liveStroke._id);
-    }
-
-    return null;
-  },
-});
-
-/**
- * Clean up old presence records (internal function).
- * Internal-only duplicate of the cron-driven cleanup; never client-callable.
- */
-export const cleanupOldPresence = internalMutation({
-  args: {},
-  returns: v.null(),
-  handler: async (ctx): Promise<null> => {
-    const oneHourAgo = Date.now() - 60 * 60 * 1000; // 1 hour
-    
-    const oldPresence = await ctx.db
-      .query("userPresence")
-      .withIndex("by_last_seen", (q) => q.lt("lastSeen", oneHourAgo))
-      .take(CLEANUP_BATCH_SIZE);
-
-    await Promise.all(oldPresence.map((presence) => ctx.db.delete(presence._id)));
-
-    // Bounded batch: keep draining a backlog instead of waiting for the next cron tick.
-    if (oldPresence.length === CLEANUP_BATCH_SIZE) {
-      await ctx.scheduler.runAfter(0, internal.presence.cleanupOldPresence, {});
     }
 
     return null;

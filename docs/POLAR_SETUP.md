@@ -28,17 +28,18 @@
 
 1. In Polar dashboard, go to Settings → Webhooks
 2. Create a new webhook:
-   - URL: `https://actions.wepaint.ai/webhooks/polar`
+   - URL: `https://site.wepaint.ai/webhooks/polar`
    - Events: Select `checkout.created`, `checkout.updated`, `checkout.expired`,
-     and `order.paid`
+     `order.paid`, and `order.refunded`
 3. Copy the webhook secret that Polar provides
 
 ## Step 3: Configure Environment Variables
 
-### In Convex Dashboard (https://dashboard.convex.dev):
+### In the Convex Deployment Environment:
 
-1. Go to Settings → Environment Variables
-2. Add the following variables:
+Open the self-hosted Convex dashboard (`http://127.0.0.1:6791` via SSH tunnel; see `selfhost/README.md`) → Settings → Environment Variables, or set them via CLI (`corepack pnpm exec convex env --env-file selfhost/.env.convex set KEY value`):
+
+1. Add the following variables:
    - `POLAR_API_KEY`: Your Polar API key (from Polar dashboard → Settings → API).
      The key must be allowed to create checkouts and to read checkouts
      (reconciliation and `order.paid` call `GET /v1/checkouts/{id}`).
@@ -59,15 +60,16 @@ currency. Discount codes are disabled for these checkout sessions.
 
 ## Step 4: Deploy
 
-1. Deploy your Convex functions:
+1. Deploy your Convex functions to self-hosted production:
 
    ```bash
-   npx convex deploy
+   corepack pnpm deploy:convex
    ```
 
-2. Run the migration to add tokens to existing users:
+2. (One-time migration for pre-token legacy accounts, if needed):
    ```bash
-   npx convex run migrations/addInitialTokensToUsers:addInitialTokensToUsers
+   corepack pnpm exec convex run --env-file selfhost/.env.convex \
+     migrations/addInitialTokensToUsers:addInitialTokensToUsers
    ```
 
 ## Testing
@@ -130,7 +132,7 @@ purchase logic:
 
 ### Webhook not receiving events
 
-- Check the webhook URL is correct: `https://actions.wepaint.ai/webhooks/polar`
+- Check the webhook URL is correct: `https://site.wepaint.ai/webhooks/polar`
 - Verify the webhook is active in Polar dashboard
 - Check Convex logs for any errors
 

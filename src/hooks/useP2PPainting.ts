@@ -77,6 +77,10 @@ export interface P2PPaintingResult {
 
 const EMPTY_PRESENCE: ReadonlyArray<P2PPresencePeer> = [];
 
+/** Per-peer bounds on live preview state from remote peers. */
+export const MAX_ACTIVE_STROKES_PER_PEER = 4;
+export const MAX_POINTS_PER_REMOTE_STROKE = 1000;
+
 function sameMetrics(a: P2PMetrics | null, b: P2PMetrics): boolean {
   return (
     !!a &&
@@ -117,29 +121,51 @@ export function applyP2PPacket(
   const strokeKey = `${peerId}:${packet.id}`;
   const point = { x: packet.x, y: packet.y, pressure: packet.p };
   store.strokes.set((prev) => {
-    const next = new Map(prev);
     const existing = prev.get(strokeKey);
     if (existing) {
+      if (existing.points.length >= MAX_POINTS_PER_REMOTE_STROKE) {
+        return prev;
+      }
+      const next = new Map(prev);
       next.set(strokeKey, {
         ...existing,
         points: [...existing.points, point],
         lastUpdate: now,
       });
-    } else {
-      const peerInfo = presence.find(
-        (p) => p.userName === peerId || p.userId?.toString() === peerId
-      );
-      const stroke: RemoteStroke = {
-        peerId,
-        strokeId: packet.id,
-        points: [point],
-        // Peer color from the latest presence snapshot
-        color: peerInfo?.userColor || '#FF0000',
-        size: 20, // Default brush size
-        lastUpdate: now,
-      };
-      next.set(strokeKey, stroke);
+      return next;
     }
+
+    const next = new Map(prev);
+    // Cap active strokes per peer by evicting their oldest stroke when full
+    let peerStrokeCount = 0;
+    let oldestKey: string | null = null;
+    let oldestUpdate = Number.POSITIVE_INFINITY;
+    for (const [k, s] of prev) {
+      if (s.peerId === peerId) {
+        peerStrokeCount++;
+        if (s.lastUpdate < oldestUpdate) {
+          oldestUpdate = s.lastUpdate;
+          oldestKey = k;
+        }
+      }
+    }
+    if (peerStrokeCount >= MAX_ACTIVE_STROKES_PER_PEER && oldestKey) {
+      next.delete(oldestKey);
+    }
+
+    const peerInfo = presence.find(
+      (p) => p.userName === peerId || p.userId?.toString() === peerId
+    );
+    const stroke: RemoteStroke = {
+      peerId,
+      strokeId: packet.id,
+      points: [point],
+      // Peer color from the latest presence snapshot
+      color: peerInfo?.userColor || '#FF0000',
+      size: 20, // Default brush size
+      lastUpdate: now,
+    };
+    next.set(strokeKey, stroke);
     return next;
   });
 }
@@ -180,13 +206,61 @@ export function useP2PPainting({
   // Peers connected to the *current* manager. Each manager gets its own set;
   // a destroyed manager can never touch the live one's.
   const connectedPeersRef = useRef<Set<string>>(new Set());
+  // Peers that have appeared in allowedPeerIds at least once. A newly joined
+  // collaborator can finish WebRTC negotiation before writing their first
+  // presence row, so only evict peers that were previously seen in presence
+  // and then disappeared (revoked/left) or already emitted live store state.
+  const seenAllowedPeersRef = useRef<Set<string>>(new Set());
   const allowedPeerIdsRef = useRef(allowedPeerIds);
-  allowedPeerIdsRef.current = allowedPeerIds;
   const presenceRef = useRef<ReadonlyArray<P2PPresencePeer>>(presence);
 
   useEffect(() => {
     presenceRef.current = presence;
   }, [presence]);
+
+  useEffect(() => {
+    allowedPeerIdsRef.current = allowedPeerIds;
+    if (!allowedPeerIds) return;
+
+    for (const peerId of allowedPeerIds) {
+      seenAllowedPeersRef.current.add(peerId);
+    }
+
+    const manager = p2pManagerRef.current;
+    const peersToEvict = new Set<string>();
+    const candidatePeers = new Set<string>([
+      ...connectedPeersRef.current,
+      ...(manager?.getTrackedPeerIds?.() ?? []),
+    ]);
+    for (const peerId of candidatePeers) {
+      if (seenAllowedPeersRef.current.has(peerId) && !allowedPeerIds.has(peerId)) {
+        peersToEvict.add(peerId);
+      }
+    }
+    for (const peerId of liveStore.cursors.get().keys()) {
+      if (!allowedPeerIds.has(peerId)) {
+        peersToEvict.add(peerId);
+      }
+    }
+    for (const stroke of liveStore.strokes.get().values()) {
+      if (!allowedPeerIds.has(stroke.peerId)) {
+        peersToEvict.add(stroke.peerId);
+      }
+    }
+
+    let evictedAnyConnected = false;
+    for (const peerId of peersToEvict) {
+      manager?.disconnectPeer?.(peerId);
+      if (connectedPeersRef.current.delete(peerId)) {
+        evictedAnyConnected = true;
+      }
+      seenAllowedPeersRef.current.delete(peerId);
+      removePeerFromStore(liveStore, peerId);
+    }
+    if (evictedAnyConnected && connectedPeersRef.current.size === 0) {
+      setIsConnected(false);
+    }
+  }, [allowedPeerIds, liveStore]);
 
   const resolvedGuestKey =
     guestKey !== undefined ? guestKey : getGuestKey(sessionId) || undefined;
@@ -199,6 +273,7 @@ export function useP2PPainting({
 
     const connectedPeers = new Set<string>();
     connectedPeersRef.current = connectedPeers;
+    seenAllowedPeersRef.current = new Set(allowedPeerIdsRef.current ?? []);
     let manager: P2PManager | null = null;
     // Callbacks are bound to this manager: once it is replaced or destroyed,
     // late events (e.g. a data channel's onclose firing after destroy) are

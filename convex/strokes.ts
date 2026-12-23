@@ -22,6 +22,47 @@ import { assertCanModifySession, canReadSession } from "./sessionAuth";
 
 const MAX_REDO_ENTRIES = 100;
 const MAX_UNDOABLE_CLEARS = 20;
+export const MAX_STROKE_POINTS = 15_000;
+export const MAX_BRUSH_SIZE = 2000;
+export const MAX_COLOR_LENGTH = 64;
+export const MAX_STROKES_AFTER = 500;
+
+export function validateStrokePayload(payload: {
+  points: ReadonlyArray<{ x: number; y: number; pressure?: number }>;
+  brushSize: number;
+  opacity: number;
+  brushColor: string;
+  userColor: string;
+}): void {
+  if (payload.points.length < 1 || payload.points.length > MAX_STROKE_POINTS) {
+    throw new Error(`Stroke must contain between 1 and ${MAX_STROKE_POINTS} points`);
+  }
+  for (const point of payload.points) {
+    if (
+      !Number.isFinite(point.x) ||
+      !Number.isFinite(point.y) ||
+      (point.pressure !== undefined && !Number.isFinite(point.pressure))
+    ) {
+      throw new Error("Stroke points must have finite coordinates and pressure");
+    }
+  }
+  if (
+    !Number.isFinite(payload.brushSize) ||
+    payload.brushSize <= 0 ||
+    payload.brushSize > MAX_BRUSH_SIZE
+  ) {
+    throw new Error(`Brush size must be a finite number in (0, ${MAX_BRUSH_SIZE}]`);
+  }
+  if (!Number.isFinite(payload.opacity) || payload.opacity < 0 || payload.opacity > 1) {
+    throw new Error("Opacity must be a finite number between 0 and 1");
+  }
+  if (payload.brushColor.length > MAX_COLOR_LENGTH) {
+    throw new Error(`Brush color is too long (max ${MAX_COLOR_LENGTH} characters)`);
+  }
+  if (payload.userColor.length > MAX_COLOR_LENGTH) {
+    throw new Error(`User color is too long (max ${MAX_COLOR_LENGTH} characters)`);
+  }
+}
 
 type ClearEntry = { batchId: string; order: number };
 type RedoEntry = { kind: "stroke" | "clear"; ref: string; order: number };
@@ -82,6 +123,7 @@ function strokeFields(s: Doc<"strokes"> | Doc<"deletedStrokes">) {
     strokeOrder: s.strokeOrder,
     isEraser: s.isEraser,
     colorMode: s.colorMode,
+    coordSpace: s.coordSpace,
   };
 }
 
@@ -148,6 +190,7 @@ export const addStroke = mutation({
     opacity: v.number(),
     isEraser: v.optional(v.boolean()),
     colorMode: v.optional(v.union(v.literal("solid"), v.literal("rainbow"))),
+    coordSpace: v.optional(v.union(v.literal("stage"), v.literal("layer"))),
     guestKey: v.optional(v.string()),
     editKey: v.optional(v.string()),
   },
@@ -169,6 +212,8 @@ export const addStroke = mutation({
       throw new Error("Unauthorized");
     }
     const effectiveUserId = user?._id;
+
+    validateStrokePayload(args);
 
     // Monotonic ordering: above every live, undone, or cleared stroke
     const strokeOrder = await nextStrokeOrder(ctx, session);
@@ -216,6 +261,7 @@ export const addStroke = mutation({
       strokeOrder,
       isEraser: args.isEraser,
       colorMode: args.colorMode,
+      coordSpace: args.coordSpace,
     });
 
     // A new stroke starts a new branch of history: the redo stack is gone.
@@ -262,6 +308,7 @@ export const getSessionStrokes = query({
     strokeOrder: v.number(),
     isEraser: v.optional(v.boolean()),
     colorMode: v.optional(v.union(v.literal("solid"), v.literal("rainbow"))),
+    coordSpace: v.optional(v.union(v.literal("stage"), v.literal("layer"))),
   })),
   handler: async (ctx, args) => {
     // First, ensure session cache is populated for fast undo/redo
@@ -320,6 +367,7 @@ export const getLayerStrokes = query({
     strokeOrder: v.number(),
     isEraser: v.optional(v.boolean()),
     colorMode: v.optional(v.union(v.literal("solid"), v.literal("rainbow"))),
+    coordSpace: v.optional(v.union(v.literal("stage"), v.literal("layer"))),
   })),
   handler: async (ctx, args) => {
     const session = await ctx.db.get(args.sessionId);
@@ -363,19 +411,23 @@ export const getStrokesAfter = query({
     strokeOrder: v.number(),
     isEraser: v.optional(v.boolean()),
     colorMode: v.optional(v.union(v.literal("solid"), v.literal("rainbow"))),
+    coordSpace: v.optional(v.union(v.literal("stage"), v.literal("layer"))),
   })),
   handler: async (ctx, args) => {
     const session = await ctx.db.get(args.sessionId);
     if (!(await canReadSession(ctx, session, args.guestKey, args.editKey))) {
       return [];
     }
+    if (!Number.isFinite(args.afterStrokeOrder)) {
+      return [];
+    }
     return await ctx.db
       .query("strokes")
-      .withIndex("by_session", (q) => 
+      .withIndex("by_session", (q) =>
         q.eq("sessionId", args.sessionId)
          .gt("strokeOrder", args.afterStrokeOrder)
       )
-      .collect();
+      .take(MAX_STROKES_AFTER);
   },
 });
 
@@ -406,21 +458,31 @@ export const removeLastStroke = mutation({
     let entry: RedoEntry;
     let remainingClears = clears;
     if (lastClear && (!top || lastClear.order > top.strokeOrder)) {
-      // Undo the clear: restore its batch with the original orders
+      // Undo the clear: restore its batch with the original orders, skipping any
+      // stroke whose target layer no longer exists in this session.
       const batch = await ctx.db
         .query("deletedStrokes")
         .withIndex("by_session_clear_batch", (q) =>
           q.eq("sessionId", args.sessionId).eq("clearBatchId", lastClear.batchId)
         )
         .collect();
-      await Promise.all(
-        batch.map((s) =>
-          Promise.all([
-            ctx.db.insert("strokes", strokeFields(s)),
-            ctx.db.delete(s._id),
-          ])
-        )
-      );
+      const layerExistsCache = new Map<string, boolean>();
+      const layerStillExists = async (layerId: Doc<"deletedStrokes">["layerId"]) => {
+        if (layerId === undefined) return true;
+        const key = String(layerId);
+        const cached = layerExistsCache.get(key);
+        if (cached !== undefined) return cached;
+        const target = await ctx.db.get(layerId);
+        const ok = target !== null && target.sessionId === args.sessionId;
+        layerExistsCache.set(key, ok);
+        return ok;
+      };
+      for (const s of batch) {
+        if (await layerStillExists(s.layerId)) {
+          await ctx.db.insert("strokes", strokeFields(s));
+        }
+        await ctx.db.delete(s._id);
+      }
       entry = { kind: "clear", ref: lastClear.batchId, order: lastClear.order };
       remainingClears = clears.slice(0, -1);
     } else if (top) {
@@ -473,49 +535,66 @@ export const restoreLastDeletedStroke = mutation({
 
     await assertCanModifySession(ctx, session, args.guestKey, { editKey: args.editKey });
 
-    const redoStack = getRedoStack(session);
-    if (redoStack.length === 0) {
+    let remaining = getRedoStack(session);
+    if (remaining.length === 0) {
       return false;
     }
-    const entry = redoStack[redoStack.length - 1];
-    const remaining = redoStack.slice(0, -1);
 
-    if (entry.kind === "stroke") {
-      const deletedId = ctx.db.normalizeId("deletedStrokes", entry.ref);
-      const row = deletedId ? await ctx.db.get(deletedId) : null;
-      if (!row || row.sessionId !== args.sessionId) {
-        // The undone stroke is gone; drop the stale entry.
-        await ctx.db.patch(args.sessionId, redoFields(remaining));
-        return false;
+    let mutatedStack = false;
+    while (remaining.length > 0) {
+      const entry = remaining[remaining.length - 1];
+      remaining = remaining.slice(0, -1);
+      mutatedStack = true;
+
+      if (entry.kind === "stroke") {
+        const deletedId = ctx.db.normalizeId("deletedStrokes", entry.ref);
+        const row = deletedId ? await ctx.db.get(deletedId) : null;
+        if (!row || row.sessionId !== args.sessionId) {
+          // Stale entry (e.g. deleted with its layer); keep popping until a valid entry is found.
+          continue;
+        }
+        if (row.layerId !== undefined) {
+          const targetLayer = await ctx.db.get(row.layerId);
+          if (!targetLayer || targetLayer.sessionId !== args.sessionId) {
+            // Layer no longer exists; clean up orphaned row and skip to the next redo entry.
+            await ctx.db.delete(row._id);
+            continue;
+          }
+        }
+        await ctx.db.insert("strokes", strokeFields(row));
+        await ctx.db.delete(row._id);
+        await ctx.db.patch(args.sessionId, {
+          ...redoFields(remaining),
+          strokeCounter: Math.max(session.strokeCounter, row.strokeOrder),
+          lastModified: Date.now(),
+        });
+        return true;
       }
-      await ctx.db.insert("strokes", strokeFields(row));
-      await ctx.db.delete(row._id);
+
+      // Re-apply the clear with its original batch id and order slot
+      await moveLiveStrokesToBatch(ctx, args.sessionId, entry.ref);
+      const clears = [...getClearHistory(session), { batchId: entry.ref, order: entry.order }];
+      const droppedClears = clears.slice(0, Math.max(0, clears.length - MAX_UNDOABLE_CLEARS));
       await ctx.db.patch(args.sessionId, {
         ...redoFields(remaining),
-        strokeCounter: Math.max(session.strokeCounter, row.strokeOrder),
+        clearHistory: clears.slice(-MAX_UNDOABLE_CLEARS),
+        strokeCounter: Math.max(session.strokeCounter, entry.order),
+        lastAction: "clear",
+        lastClearBatchId: entry.ref,
         lastModified: Date.now(),
       });
+      await scheduleDiscard(
+        ctx,
+        args.sessionId,
+        droppedClears.map((c) => ({ kind: "clear" as const, ref: c.batchId, order: c.order })),
+      );
       return true;
     }
 
-    // Re-apply the clear with its original batch id and order slot
-    await moveLiveStrokesToBatch(ctx, args.sessionId, entry.ref);
-    const clears = [...getClearHistory(session), { batchId: entry.ref, order: entry.order }];
-    const droppedClears = clears.slice(0, Math.max(0, clears.length - MAX_UNDOABLE_CLEARS));
-    await ctx.db.patch(args.sessionId, {
-      ...redoFields(remaining),
-      clearHistory: clears.slice(-MAX_UNDOABLE_CLEARS),
-      strokeCounter: Math.max(session.strokeCounter, entry.order),
-      lastAction: "clear",
-      lastClearBatchId: entry.ref,
-      lastModified: Date.now(),
-    });
-    await scheduleDiscard(
-      ctx,
-      args.sessionId,
-      droppedClears.map((c) => ({ kind: "clear" as const, ref: c.batchId, order: c.order })),
-    );
-    return true;
+    if (mutatedStack) {
+      await ctx.db.patch(args.sessionId, redoFields([]));
+    }
+    return false;
   },
 });
 
@@ -586,24 +665,9 @@ export const deleteStroke = mutation({
     // Deleting arbitrary strokes is owner-only, even on public sessions
     await assertCanModifySession(ctx, session, args.guestKey, { ownerOnly: true });
 
-    // Save the stroke to deletedStrokes before deleting
-    await ctx.db.insert("deletedStrokes", {
-      sessionId: stroke.sessionId,
-      layerId: stroke.layerId,
-      userId: stroke.userId,
-      userColor: stroke.userColor,
-      points: stroke.points,
-      brushColor: stroke.brushColor,
-      brushSize: stroke.brushSize,
-      opacity: stroke.opacity,
-      strokeOrder: stroke.strokeOrder,
-      isEraser: stroke.isEraser,
-      colorMode: stroke.colorMode,
-      deletedAt: Date.now(),
-    });
-
-    // Delete the stroke
+    // Hard-delete without inserting an unreachable deletedStrokes row
     await ctx.db.delete(stroke._id);
+    await ctx.db.patch(stroke.sessionId, { lastModified: Date.now() });
 
     return true;
   },

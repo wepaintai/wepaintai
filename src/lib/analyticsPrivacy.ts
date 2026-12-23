@@ -9,24 +9,44 @@ import type { CaptureResult } from 'posthog-js'
  * `$session_entry_url`, `$initial_current_url`, `$referrer`, ...). The token
  * is scrubbed from the address bar before `posthog.init` (see client.tsx);
  * these helpers are the second layer: every URL-shaped string in an outgoing
- * event loses its fragment and any `edit` query parameter.
+ * event loses its fragment, any case-insensitive `edit` query parameter, and
+ * nested secrets embedded inside URL-like query params (e.g. `redirect`).
  */
 
 const URL_LIKE = /^(https?:\/\/|\/)/i
 const MAX_DEPTH = 6
 
-/** Strip the fragment and any `edit` query parameter from a URL string. */
-export function sanitizeAnalyticsUrl(value: string): string {
+/** Strip fragments, case-insensitive `edit` params, and nested URL secrets. */
+export function sanitizeAnalyticsUrl(value: string, depth = 0): string {
   if (!URL_LIKE.test(value)) return value
-  if (!value.includes('#') && !/[?&]edit=/i.test(value)) return value
+  if (!value.includes('#') && !value.includes('?')) return value
+
   const hashIndex = value.indexOf('#')
   let url = hashIndex === -1 ? value : value.slice(0, hashIndex)
   const queryIndex = url.indexOf('?')
   if (queryIndex !== -1) {
     const params = new URLSearchParams(url.slice(queryIndex + 1))
-    if (params.has('edit')) {
-      params.delete('edit')
-      const rest = params.toString()
+    const cleaned = new URLSearchParams()
+    let changed = false
+
+    for (const [key, paramValue] of params.entries()) {
+      if (key.toLowerCase() === 'edit') {
+        changed = true
+        continue
+      }
+      if (depth < MAX_DEPTH && URL_LIKE.test(paramValue)) {
+        const sanitizedParam = sanitizeAnalyticsUrl(paramValue, depth + 1)
+        if (sanitizedParam !== paramValue) {
+          changed = true
+        }
+        cleaned.append(key, sanitizedParam)
+      } else {
+        cleaned.append(key, paramValue)
+      }
+    }
+
+    if (changed) {
+      const rest = cleaned.toString()
       url = url.slice(0, queryIndex) + (rest ? `?${rest}` : '')
     }
   }

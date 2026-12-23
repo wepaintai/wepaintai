@@ -9,6 +9,7 @@ import {
   MAX_UPLOAD_INTENTS_PER_WINDOW,
   UPLOAD_RATE_WINDOW_MS,
 } from './imageValidation'
+import { UPLOAD_INTENT_CLEANUP_BUDGET } from './images'
 import schema from './schema'
 import { modules } from './test.setup'
 import { sha256Hex } from './uploadToken'
@@ -233,6 +234,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  vi.useRealTimers()
   vi.unstubAllEnvs()
 })
 
@@ -638,20 +640,75 @@ describe('image upload flow: intent -> POST /uploads/image -> commit (AUD-009)',
     expect(await t.run(async (ctx) => (await ctx.db.query('uploadedImages').collect()).length)).toBe(1)
   })
 
-  test('cleanup works in bounded batches and reschedules itself while work remains', async () => {
+  test('cleanup works in a shared bounded budget of 50 intents and reschedules itself while work remains', async () => {
+    vi.useFakeTimers()
     const { t, sessionId } = await seedImages({ ownerAuthId: 'batch-owner' })
     await t.run(async (ctx) => {
       const past = Date.now() - 1_000
-      for (let i = 0; i < 101; i++) {
+      const veryOld = Date.now() - UPLOAD_RATE_WINDOW_MS - 10_000
+      for (let i = 0; i < 30; i++) {
         await ctx.db.insert('imageUploadIntents', { sessionId, createdAt: past, expiresAt: past })
       }
+      for (let i = 0; i < 30; i++) {
+        await ctx.db.insert('imageUploadIntents', {
+          sessionId,
+          createdAt: veryOld,
+          expiresAt: veryOld,
+          consumedAt: veryOld,
+        })
+      }
     })
-    expect(await t.mutation(internal.images.cleanupExpiredUploadIntents, {})).toEqual({
-      abandoned: 100,
-      purged: 0,
+    const result = await t.mutation(internal.images.cleanupExpiredUploadIntents, {})
+    expect(result).toEqual({
+      abandoned: 30,
+      purged: UPLOAD_INTENT_CLEANUP_BUDGET - 30,
     })
+    expect(result.abandoned + result.purged).toBe(UPLOAD_INTENT_CLEANUP_BUDGET)
     const scheduled = await t.run((ctx) => ctx.db.system.query('_scheduled_functions').collect())
     expect(scheduled.map((job) => job.name)).toContain('images:cleanupExpiredUploadIntents')
+
+    // Drain the scheduled follow-up run so the remaining 10 stale intents are purged too
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
+    const remaining = await t.run((ctx) => ctx.db.query('imageUploadIntents').collect())
+    expect(remaining).toHaveLength(30)
+  })
+
+  test('revoking or rotating editKey immediately blocks pending edit-link upload intents while keeping owner intents working', async () => {
+    const editKey = 'upload-collab-edit-key-0123456789'
+    const { t, sessionId } = await seedImages({ ownerAuthId: 'upload-link-owner', editKey })
+    const owner = t.withIdentity({ subject: 'upload-link-owner' })
+
+    const collabIntent = await t.mutation(api.images.createUploadIntent, { sessionId, editKey })
+    const ownerIntent = await owner.mutation(api.images.createUploadIntent, { sessionId })
+    const before = await storageCount(t)
+
+    // Rotate edit link -> collaborator's pending intent can no longer upload bytes
+    await owner.mutation(api.paintingSessions.rotateEditLink, { sessionId })
+    const rejected = await postUpload(t, collabIntent, makePngBytes(64, 64))
+    expect(rejected.status).toBe(403)
+    expect(await storageCount(t)).toBe(before)
+
+    // Even a racing attachUploadToIntent deletes the blob and returns 403
+    const racingBlob = await t.run((ctx) =>
+      ctx.storage.store(new Blob([makePngBytes(32, 32)], { type: 'image/png' })),
+    )
+    const attachResult = await t.mutation(internal.images.attachUploadToIntent, {
+      intentId: collabIntent.intentId,
+      uploadTokenHash: sha256Hex(collabIntent.uploadToken),
+      storageId: racingBlob,
+      mimeType: 'image/png',
+      width: 32,
+      height: 32,
+    })
+    expect(attachResult).toEqual({
+      ok: false,
+      status: 403,
+      error: 'Edit link is no longer valid',
+    })
+    expect(await t.run((ctx) => ctx.storage.get(racingBlob))).toBeNull()
+
+    // Owner's own intent is unaffected by rotating the edit link
+    expect((await postUpload(t, ownerIntent, makePngBytes(64, 64))).status).toBe(200)
   })
 
   test('rate-limits open intents and intents per hour per user, guest owner and public session', async () => {
@@ -1006,5 +1063,73 @@ describe('image mutation authorization', () => {
         height: 100,
       }),
     ).rejects.toThrow('Unauthorized')
+  })
+
+  test('getSessionImages refreshes both url and imageUrl for AI images, and transform updaters reject non-finite values', async () => {
+    const ownerAuthId = 'ai-url-owner'
+    const { t, sessionId, uploadedImageId, aiImageId } = await seedImages({ ownerAuthId })
+    const owner = t.withIdentity({ subject: ownerAuthId })
+
+    const freshStorageId = await t.run(async (ctx) => {
+      const storageId = await ctx.storage.store(
+        new Blob([makePngBytes(50, 50)], { type: 'image/png' }),
+      )
+      // Simulate a stale persisted imageUrl on the AI layer
+      await ctx.db.patch(aiImageId, {
+        storageId,
+        imageUrl: 'https://stale.example.com/expired.png',
+      })
+      return storageId
+    })
+    const expectedUrl = await t.run((ctx) => ctx.storage.getUrl(freshStorageId))
+
+    const sessionImages = await owner.query(api.images.getSessionImages, { sessionId })
+    const aiLayer = sessionImages.find((img) => img._id === aiImageId)
+    expect(aiLayer?.url).toBe(expectedUrl)
+    expect('imageUrl' in (aiLayer ?? {}) ? (aiLayer as { imageUrl: string }).imageUrl : undefined).toBe(
+      expectedUrl,
+    )
+
+    // Non-finite transform values and out-of-range opacity are rejected
+    await expect(
+      owner.mutation(api.images.updateImageTransform, { imageId: uploadedImageId, x: Number.NaN }),
+    ).rejects.toThrow('finite number')
+    await expect(
+      owner.mutation(api.images.updateAIImageTransform, {
+        imageId: aiImageId,
+        scale: Number.POSITIVE_INFINITY,
+      }),
+    ).rejects.toThrow('finite number')
+    await expect(
+      owner.mutation(api.images.updateAIImageTransform, { imageId: aiImageId, opacity: -0.1 }),
+    ).rejects.toThrow('opacity')
+  })
+
+  test('deleteImage and deleteAIImage normalize layer orders across paintLayers and image tables', async () => {
+    const ownerAuthId = 'image-delete-order-owner'
+    const { t, sessionId, uploadedImageId, aiImageId } = await seedImages({ ownerAuthId })
+    const owner = t.withIdentity({ subject: ownerAuthId })
+
+    const paintLayerId = await t.run(async (ctx) => {
+      const id = await ctx.db.insert('paintLayers', {
+        sessionId,
+        name: 'Layer 1',
+        layerOrder: 0,
+        visible: true,
+        opacity: 1,
+        createdAt: Date.now(),
+      })
+      return id
+    })
+
+    await owner.mutation(api.images.deleteImage, { imageId: uploadedImageId })
+    const afterFirst = await t.run(async (ctx) => ({
+      paint: (await ctx.db.get(paintLayerId))?.layerOrder,
+      ai: (await ctx.db.get(aiImageId))?.layerOrder,
+    }))
+    expect(afterFirst).toEqual({ paint: 0, ai: 1 })
+
+    await owner.mutation(api.images.deleteAIImage, { imageId: aiImageId })
+    expect((await t.run((ctx) => ctx.db.get(paintLayerId)))?.layerOrder).toBe(0)
   })
 })

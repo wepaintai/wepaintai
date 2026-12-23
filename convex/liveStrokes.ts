@@ -2,9 +2,13 @@ import { mutation, query, internalMutation } from "./_generated/server";
 import { v } from "convex/values";
 import { internal } from "./_generated/api";
 import { assertCanModifySession, canReadSession } from "./sessionAuth";
+import { validateStrokePayload } from "./strokes";
 
 /** Max rows a cleanup run deletes before rescheduling itself. */
 const CLEANUP_BATCH_SIZE = 200;
+const MAX_LIVE_STROKES_PER_QUERY = 100;
+const MAX_GUEST_ID_LENGTH = 128;
+const MAX_USER_NAME_LENGTH = 100;
 
 /**
  * Update or create a live stroke for a user
@@ -42,6 +46,14 @@ export const updateLiveStroke = mutation({
     if (args.userId && (!user || user._id !== args.userId)) {
       throw new Error("Unauthorized");
     }
+    if (args.guestId !== undefined && args.guestId.length > MAX_GUEST_ID_LENGTH) {
+      throw new Error(`guestId is too long (max ${MAX_GUEST_ID_LENGTH} characters)`);
+    }
+    if (args.userName.length > MAX_USER_NAME_LENGTH) {
+      throw new Error(`userName is too long (max ${MAX_USER_NAME_LENGTH} characters)`);
+    }
+    validateStrokePayload(args);
+
     const effectiveUserId = user?._id;
     const effectiveGuestId = effectiveUserId ? undefined : args.guestId;
 
@@ -143,7 +155,8 @@ export const getLiveStrokes = query({
       .withIndex("by_session_last_updated", (q) =>
         q.eq("sessionId", args.sessionId).gt("lastUpdated", thirtySecondsAgo)
       )
-      .collect();
+      .order("desc")
+      .take(MAX_LIVE_STROKES_PER_QUERY);
     // Never expose a guest's per-browser guestId: it keys their presence and
     // live stroke, so leaking it would let others impersonate them.
     return rows.map(({ guestId: _guestId, ...stroke }) => stroke);
@@ -176,6 +189,9 @@ export const clearLiveStroke = mutation({
     // requires the caller to be signed in as that user
     if (args.userId && (!user || user._id !== args.userId)) {
       throw new Error("Unauthorized");
+    }
+    if (args.guestId !== undefined && args.guestId.length > MAX_GUEST_ID_LENGTH) {
+      throw new Error(`guestId is too long (max ${MAX_GUEST_ID_LENGTH} characters)`);
     }
     const effectiveUserId = user?._id;
     const effectiveGuestId = effectiveUserId ? undefined : args.guestId;

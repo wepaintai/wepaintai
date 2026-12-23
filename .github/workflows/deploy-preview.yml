@@ -36,7 +36,7 @@ jobs:
       vars.PREVIEWS_ENABLED == 'true' &&
       (github.event_name == 'workflow_dispatch' ||
       (github.event.pull_request.head.repo.full_name == github.repository &&
-      github.actor != 'dependabot[bot]'))
+      github.event.pull_request.user.login != 'dependabot[bot]'))
     runs-on: [self-hosted, mini]
     # Configure required reviewers on this environment (Settings > Environments)
     # to gate every preview deploy behind a maintainer approval.

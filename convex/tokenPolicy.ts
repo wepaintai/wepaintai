@@ -27,8 +27,12 @@ export function assertPositiveTokenAmount(amount: number, label = 'Token amount'
   return amount
 }
 
+export function isValidTokenBalance(balance: number): boolean {
+  return Number.isSafeInteger(balance) && balance >= 0
+}
+
 export function assertValidTokenBalance(balance: number): number {
-  if (!Number.isSafeInteger(balance) || balance < 0) {
+  if (!isValidTokenBalance(balance)) {
     throw new Error('Token balance must be a non-negative safe integer')
   }
   return balance

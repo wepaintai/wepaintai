@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -54,6 +54,8 @@ describe('GitHub workflows', () => {
   test('deploy-preview stays off unless PREVIEWS_ENABLED is set (audit #102)', () => {
     const wf = read('.github/workflows/deploy-preview.yml')
     expect(wf).toMatch(/^ {4}if: >-\n {6}vars\.PREVIEWS_ENABLED == 'true' &&$/m)
+    expect(wf).toContain("github.event.pull_request.user.login != 'dependabot[bot]'")
+    expect(wf).not.toContain("github.actor != 'dependabot[bot]'")
   })
 
   test('cleanup-preview never executes host-installed helpers', () => {
@@ -66,6 +68,18 @@ describe('GitHub workflows', () => {
     expect(code).not.toContain('wepaintai-previews/bin/')
     expect(wf).toContain('"$GITHUB_WORKSPACE/trusted/selfhost/preview/remove-preview.sh" "$PR"')
     expect(wf).not.toContain('head.sha')
+    expect(wf).toContain("github.event.pull_request.user.login != 'dependabot[bot]'")
+    expect(wf).not.toContain("github.actor != 'dependabot[bot]'")
+    expect(wf).not.toContain('for NEXT_FILE in $(find')
+    expect(wf).toContain("if: steps.remove.outputs.slot != 'none' && vars.PREVIEWS_ENABLED == 'true'")
+  })
+
+  test('ci workflow caches pnpm, audits prod deps, and syntax-checks zsh scripts', () => {
+    const ci = read('.github/workflows/ci.yml')
+    expect(ci).toContain('cache: pnpm')
+    expect(ci).not.toContain('corepack enable')
+    expect(ci).toContain('pnpm audit --prod --audit-level=high')
+    expect(ci).toContain('zsh -n selfhost/bin/*.sh')
   })
 
   test('preview README no longer claims fork PRs never execute on the mini', () => {
@@ -81,6 +95,17 @@ describe('self-host configuration', () => {
     const compose = read('selfhost/docker-compose.yml')
     expect(compose).toContain(`image: \${CONVEX_BACKEND_IMAGE:-${BACKEND_DIGEST}}`)
     expect(compose).toContain(`image: \${CONVEX_DASHBOARD_IMAGE:-${DASHBOARD_DIGEST}}`)
+  })
+
+  test('docker compose hardens secrets, beacon, resource limits, and healthchecks', () => {
+    const compose = read('selfhost/docker-compose.yml')
+    expect(compose).toContain('INSTANCE_SECRET=${INSTANCE_SECRET:?INSTANCE_SECRET is required}')
+    expect(compose).toContain('DISABLE_BEACON=${DISABLE_BEACON:-true}')
+    expect(compose).toContain('mem_limit: ${CONVEX_BACKEND_MEM_LIMIT:-2g}')
+    expect(compose).toContain('cpus: ${CONVEX_BACKEND_CPUS:-2.0}')
+    expect(compose).toContain('mem_limit: ${CONVEX_DASHBOARD_MEM_LIMIT:-512m}')
+    expect(compose).toContain('cpus: ${CONVEX_DASHBOARD_CPUS:-1.0}')
+    expect(compose.split('healthcheck:').length - 1).toBe(2)
   })
 
   test.each([
@@ -113,18 +138,33 @@ describe('self-host configuration', () => {
     expect(read('selfhost/bin/start-app.sh')).toContain('export HOST="${WEPAINTAI_HOST:-127.0.0.1}"')
   })
 
-  test('launchd plists do not point into ~/Documents', () => {
+  test('launchd plists do not point into ~/Documents or /tmp', () => {
     for (const plist of ['com.wepaintai.app.plist', 'com.wepaintai.backup.plist']) {
       const text = read(`selfhost/launchd/${plist}`)
       expect(text).not.toContain('/Documents/')
+      expect(text).not.toContain('/tmp/')
       expect(text).toContain('/apps/wepaintai/selfhost/bin/')
+      expect(text).toContain('/Users/YOUR_USER/Library/Logs/wepaintai/')
     }
   })
 
-  test('backup.sh defaults to ~/apps/wepaintai', () => {
-    expect(read('selfhost/bin/backup.sh')).toContain(
-      'REPO_DIR="${WEPAINTAI_DIR:-$HOME/apps/wepaintai}"'
-    )
+  test('deploy-preview.sh enforces top-level umask 077 and NITRO_HOST=127.0.0.1', () => {
+    const script = read('selfhost/preview/deploy-preview.sh')
+    const umaskIdx = script.indexOf('umask 077')
+    const newSlotIdx = script.indexOf('if [ "$new_slot" = "true" ]; then')
+    expect(umaskIdx).toBeGreaterThan(-1)
+    expect(newSlotIdx).toBeGreaterThan(umaskIdx)
+    expect(script).toContain('<key>NITRO_HOST</key><string>127.0.0.1</string>')
+  })
+
+  test('backup.sh defaults to ~/apps/wepaintai and hardens backup writes', () => {
+    const script = read('selfhost/bin/backup.sh')
+    expect(script).toContain('REPO_DIR="${WEPAINTAI_DIR:-$HOME/apps/wepaintai}"')
+    expect(script).toContain('umask 077')
+    expect(script).toContain('+%Y-%m-%d_%H%M%S')
+    expect(script).toContain('.tmp.zip')
+    expect(script).toContain('trap cleanup EXIT')
+    expect(script).toContain('mv -f -- "$TMP_FILE" "$BACKUP_FILE"')
   })
 
   const hasZsh = spawnSync('zsh', ['-c', 'true']).status === 0
@@ -144,4 +184,73 @@ describe('self-host configuration', () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  test.skipIf(!hasZsh)('backup.sh rejects overlapping runs when another backup holds the lock', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'backup-lock-'))
+    try {
+      mkdirSync(join(dir, 'selfhost'))
+      writeFileSync(join(dir, 'selfhost', '.env.convex'), '')
+      mkdirSync(join(dir, 'node_modules', '.bin'), { recursive: true })
+      writeFileSync(join(dir, 'node_modules', '.bin', 'convex'), '#!/bin/sh\nexit 0\n', {
+        mode: 0o755,
+      })
+      const backupDir = join(dir, 'backups')
+      mkdirSync(join(backupDir, '.backup.lock'), { recursive: true })
+      writeFileSync(join(backupDir, '.backup.lock', 'pid'), `${process.pid}\n`)
+      const r = spawnSync('zsh', [join(REPO, 'selfhost/bin/backup.sh')], {
+        encoding: 'utf8',
+        env: { ...process.env, WEPAINTAI_DIR: dir, WEPAINTAI_BACKUP_DIR: backupDir },
+      })
+      expect(r.status).toBe(1)
+      expect(r.stderr).toContain('another backup is already running')
+      expect(readFileSync(join(backupDir, '.backup.lock', 'pid'), 'utf8').trim()).toBe(
+        String(process.pid)
+      )
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test.skipIf(!hasZsh)('backup.sh reclaims stale empty-PID locks older than 10s', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'backup-stale-lock-'))
+    try {
+      mkdirSync(join(dir, 'selfhost'))
+      writeFileSync(join(dir, 'selfhost', '.env.convex'), '')
+      mkdirSync(join(dir, 'node_modules', '.bin'), { recursive: true })
+      writeFileSync(join(dir, 'node_modules', '.bin', 'convex'), '#!/bin/sh\nexit 0\n', {
+        mode: 0o755,
+      })
+      const backupDir = join(dir, 'backups')
+      const lockDir = join(backupDir, '.backup.lock')
+      mkdirSync(lockDir, { recursive: true })
+      const past = new Date(Date.now() - 30_000)
+      utimesSync(lockDir, past, past)
+      // Fails later on export (no real Convex), proving the stale lock was reclaimed.
+      const r = spawnSync('zsh', [join(REPO, 'selfhost/bin/backup.sh')], {
+        encoding: 'utf8',
+        env: { ...process.env, WEPAINTAI_DIR: dir, WEPAINTAI_BACKUP_DIR: backupDir },
+      })
+      expect(r.stderr).not.toContain('another backup is already running')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test.skipIf(!hasZsh)(
+    'start-app.sh fails loudly when the built server entrypoint is missing',
+    () => {
+      const dir = mkdtempSync(join(tmpdir(), 'start-app-'))
+      try {
+        const r = spawnSync('zsh', [join(REPO, 'selfhost/bin/start-app.sh')], {
+          encoding: 'utf8',
+          env: { ...process.env, WEPAINTAI_DIR: dir },
+        })
+        expect(r.status).toBe(1)
+        expect(r.stderr).toContain('.output/server/index.mjs')
+        expect(r.stderr).toContain('corepack pnpm build')
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    }
+  )
 })

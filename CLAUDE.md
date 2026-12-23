@@ -4,16 +4,18 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Commands
 
+Requires Node.js 22+ (`>=22.12.0`) and pnpm via Corepack (`corepack pnpm`).
+
 ```bash
 # Development
-pnpm dev              # Local dev with local Convex backend (free)
+pnpm dev              # Local dev (Vite on :3000 + local Convex backend)
 pnpm dev:cloud        # Local dev with cloud Convex backend
-pnpm dev:prod-db      # Local dev connected to production database (use with caution!)
-pnpm build            # Build for production
-pnpm start            # Start production server
+pnpm dev:prod-db      # Local frontend connected to self-hosted prod Convex (use with caution!)
+pnpm build            # Build for production (TanStack Start + Nitro SSR)
+pnpm start            # Start production server from .output/
 
 # Individual services (if needed)
-pnpm dev:app          # Frontend only
+pnpm dev:app          # Frontend only (port 3000)
 pnpm dev:convex:local # Local Convex backend only
 pnpm dev:convex:cloud # Cloud Convex backend only
 
@@ -23,27 +25,32 @@ pnpm dev:convex:cloud # Cloud Convex backend only
 npx convex deployment create travis-irby:wepaint-core:local --select
 # (equivalent alternative: npx convex dev --once --configure=existing --project wepaint-core --team travis-irby)
 
-# Convex deployment
-npx convex deploy     # Deploy backend to production
+# Self-hosted production operations (run on the Mac mini)
+pnpm deploy:convex    # Deploy backend functions/schema via selfhost/.env.convex
+pnpm backup:convex    # Run verified backup via selfhost/bin/backup.sh
 
-# Quality checks
+# Quality checks & tests
 pnpm typecheck        # TypeScript check (app + convex)
+pnpm test             # Vitest in watch mode
+pnpm test:run         # Run all Vitest suites once (convex, src, server, selfhost)
 pnpm lint             # ESLint (existing debt is reported as warnings)
 pnpm format           # Prettier write / format:check to verify
 ```
 
-Note: No test runner is configured yet.
+Vitest is configured in `vitest.config.ts` (`convex-test` for Convex backend tests, `happy-dom` / `node` for frontend, middleware, and self-host tests).
 
 ## Architecture
 
 ### Tech Stack
 
-- **Frontend**: TanStack Start (React 19 + file-based routing), TypeScript, Tailwind CSS
-- **Backend**: Convex (real-time serverless database with WebSocket support)
-- **Authentication**: Better Auth (self-hosted, via @convex-dev/better-auth component)
-- **Drawing**: perfect-freehand library for smooth strokes
-- **Canvas Library**: Konva.js (via react-konva) for advanced canvas rendering and layer management
-- **Deployment**: Vercel (frontend) + Convex Cloud (backend)
+- **Frontend**: TanStack Start (React 19 + file-based routing + Nitro SSR), TypeScript, Tailwind CSS v4 (`@tailwindcss/vite`)
+- **Backend**: Convex (self-hosted real-time database, file storage, and HTTP actions)
+- **Authentication**: Better Auth (self-hosted Google OAuth via `@convex-dev/better-auth`)
+- **AI**: Google Gemini (image generation) and Replicate (Flux Kontext Pro generation, background removal, and image merging)
+- **Billing**: Polar (one-time token packs, Standard Webhooks verification, periodic reconciliation)
+- **Drawing**: `perfect-freehand` library for smooth strokes
+- **Canvas Library**: Konva.js (via `react-konva`) for canvas rendering and layer management
+- **Deployment**: Self-hosted on Mac mini — TanStack Start/Nitro Node server via launchd + Convex backend/dashboard in Docker behind Cloudflare Tunnel (see `selfhost/README.md` and `.agents/skills/deploy-mini/SKILL.md`)
 
 ### Key Patterns
 
@@ -54,9 +61,7 @@ Note: No test runner is configured yet.
    - URL-based session sharing
 
 2. **Canvas Architecture**
-   - **Dual Implementation**:
-     - `Canvas.tsx`: Traditional HTML5 Canvas implementation (legacy)
-     - `KonvaCanvas.tsx`: Konva.js implementation with advanced features (recommended)
+   - `KonvaCanvas.tsx`: Konva.js canvas renderer with per-layer transform groups, RAF-isolated live stroke rendering, and P2P live previews
    - **Konva Features**:
      - Each visual layer maps to a Konva Layer component
      - Built-in dragging support for layers when pan tool is active
@@ -73,31 +78,44 @@ Note: No test runner is configured yet.
 
 ### Directory Structure
 
-- `/app`: React components and routes
-  - `/routes`: File-based routing pages
-  - `/components`: UI components (Canvas, ToolPanel, etc.)
-  - `/hooks`: Custom React hooks
-- `/convex`: Backend functions and schema
-  - Real-time queries, mutations, and subscriptions
-  - Database schema defined in `schema.ts`
+- `src/`: React + TypeScript frontend
+  - `routes/`: TanStack Router file-based routes (`__root.tsx`, `index.tsx`, `login.tsx`, `sign-up.tsx`, `api/auth/$.ts`)
+  - `components/`: UI components (`PaintingView`, `KonvaCanvas`, `ToolPanel`, modals, etc.)
+  - `hooks/`: Custom React hooks
+  - `context/`: Editor and clipboard React contexts
+  - `lib/`: Convex client, Better Auth client/server proxy, WebRTC, security/privacy helpers
+  - `utils/`: Canvas, export, and guest-key utilities
+  - `styles/`: Tailwind CSS v4 stylesheet (`app.css`)
+- `server/`: Nitro SSR middleware (`middleware/canonical-host.ts`)
+- `convex/`: Backend queries, mutations, actions, HTTP router (`http.ts`), crons (`crons.ts`), and `schema.ts`
+- `selfhost/`: Mac mini self-hosting stack (Docker Compose, launchd plists, backup/start scripts, PR preview pool)
+- `docs/`: Setup guides (e.g., `POLAR_SETUP.md`)
+- `public/`: Static assets
 
 ### Environment Variables
 
-- `VITE_CONVEX_URL`: Backend URL (auto-set by dev commands)
-- `VITE_CONVEX_SITE_URL`: Convex HTTP actions URL (`.convex.site` for cloud, `https://site.wepaint.ai` for self-hosted prod) — used by the Better Auth server proxy
+- `VITE_CONVEX_URL`: Backend API/WebSocket URL (`http://127.0.0.1:3210` locally, `https://api.wepaint.ai` in self-hosted prod)
+- `VITE_CONVEX_SITE_URL`: Convex HTTP actions URL (`http://127.0.0.1:3211` locally, `.convex.site` for cloud, `https://site.wepaint.ai` for self-hosted prod) — used by the Better Auth server proxy, image uploads, and presence beacons
+- `VITE_APP_URL`: (Optional) Public application origin (e.g. `https://app.wepaint.ai`)
 - `VITE_INTERNAL_HIDE_ADMIN_PANEL`: Hide debug panel in production
-- `VITE_AUTH_DISABLED`: Disable all auth for local dev (set to 'true' to bypass auth, 'false' or unset for normal auth flow)
+- `VITE_AUTH_DISABLED`: Disable all auth for local dev (set to `true` to bypass auth, `false` or unset for normal auth flow)
+- `VITE_POSTHOG_KEY`: (Optional) PostHog project key; analytics only initialize in production builds when set
 - Frontend env vars must be prefixed with `VITE_`
-- `AUTH_TRUSTED_HOSTS` (optional, frontend server runtime env): extra comma-separated hosts/origins whose `X-Forwarded-Host` the `/api/auth` proxy may forward. Built in: `app.wepaint.ai`, `wepaint.ai`, `www.wepaint.ai`, `preview-pr-<N>.wepaint.ai`, `preview-auth-<N>.wepaint.ai`, plus hosts of `SITE_URL`/`APP_URL`/`VITE_APP_URL` if set and localhost in dev; any other forwarded host is replaced by the request's own host
+- `AUTH_TRUSTED_HOSTS` (optional, frontend server runtime env): extra comma-separated hosts/origins whose `X-Forwarded-Host` the `/api/auth` proxy may forward. Built in: `app.wepaint.ai`, `preview-pr-<N>.wepaint.ai`, `preview-auth-<N>.wepaint.ai`, plus hosts of `SITE_URL`/`APP_URL`/`VITE_APP_URL` if set and localhost in dev; any other forwarded host is replaced by the request's own host
 
 #### Convex Backend Environment Variables
 
-Set these in the Convex dashboard (Settings > Environment Variables):
+Set these in the self-hosted Convex dashboard (`http://127.0.0.1:6791` via SSH tunnel) or via `corepack pnpm exec convex env --env-file selfhost/.env.convex set KEY value`:
 
-- `REPLICATE_API_TOKEN`: Your Replicate API token for AI image generation
+- `GEMINI_API_KEY`: Google Gemini API key for Gemini image generation (`convex/geminiGeneration.ts`)
+- `GEMINI_MODEL`: (Optional) Gemini model ID (default: `gemini-2.5-flash-image-preview`)
+- `REPLICATE_API_TOKEN`: Your Replicate API token for AI image generation, background removal, and image merging
 - `REPLICATE_MODEL_VERSION`: Replicate model version ID (default: `15589a1a9e6b240d246752fc688267b847db4858910cc390794703384b6a5443` for Flux Kontext Pro)
+- `REPLICATE_BG_REMOVAL_VERSION`: (Optional) Replicate model version override for background removal (`convex/backgroundRemoval.ts`)
+- `REPLICATE_IMAGE_MERGER_VERSION`: (Optional) Replicate model version override for image merging (`convex/imageMerger.ts`)
 - `REPLICATE_TIMEOUT_SECONDS`: Timeout for Replicate API calls in seconds (default: 180) - applies to AI generation, background removal, and image merge operations
 - `REPLICATE_POLL_INTERVAL_MS`: (Optional) Replicate status poll interval in ms (default: 1000); transient poll errors back off from this value
+- `AI_GEN_DEBUG`: (Optional) Set `true` to enable verbose AI generation debug logs
 - `POLAR_API_KEY`: Your Polar API key for payment processing
 - `POLAR_WEBHOOK_SECRET`: Webhook secret from Polar for signature verification
 - `POLAR_PRODUCT_ID_50`: Polar product ID for the fixed $4.99 / 50-token package
@@ -213,18 +231,17 @@ redirects to `/login`; both are a single "Continue with Google" button.
 
 ### AI Image Generation
 
-- Uses Replicate's Flux Kontext Pro model for AI image editing
-- The model takes the canvas content as input along with a text prompt
-- Weight parameter controls canvas influence (0-1 in UI, mapped to 0-2 for Replicate API)
-  - UI slider: 0 = ignore canvas, 1 = maximum canvas preservation
-  - Default weight: 0.85 (translates to 1.7 in Replicate)
-- Known issue: Replicate sometimes returns URLs as character arrays instead of strings
-  - The code handles this by detecting and joining character arrays
-- Images are stored in Convex storage for reliable serving
-- Safety tolerance is limited to 2 when using input images
-- Content moderation can sometimes flag benign content - users should try different prompts
-- API parameter naming: Uses `input_image` (not `image`) for the canvas URL
-- Production Convex URL: `https://graceful-blackbird-369.convex.cloud`
+- Supports two generation providers plus two Replicate image tools (all cost 1 token per operation with atomic pre-debit and automatic refund on pre-acceptance failures):
+  - **Google Gemini** (`convex/geminiGeneration.ts`): native image editing using `GEMINI_MODEL` (default `gemini-2.5-flash-image-preview`)
+  - **Replicate Flux Kontext Pro** (`convex/aiGeneration.ts`): canvas-conditioned editing with adjustable weight (0–1 in UI, mapped to 0–2 for Replicate; default 0.85 → 1.7)
+  - **Background Removal** (`convex/backgroundRemoval.ts`): Replicate cutout for image layers (`REPLICATE_BG_REMOVAL_VERSION` optional override)
+  - **Image Merging** (`convex/imageMerger.ts`): Replicate two-layer image merge with optional control layer (`REPLICATE_IMAGE_MERGER_VERSION` optional override)
+- Known Replicate quirk: Replicate sometimes returns URLs as character arrays instead of strings; `extractOutputUrl` handles this
+- Generated/processed images are validated and stored in Convex storage for reliable serving
+- Safety tolerance is limited to 2 when using input images on Replicate
+- Content moderation can sometimes flag benign content — users should try different prompts
+- API parameter naming: Flux Kontext Pro uses `input_image` (not `image`) for the canvas URL
+- Self-hosted production URLs: app `https://app.wepaint.ai`, Convex API/WS `https://api.wepaint.ai`, Convex HTTP actions/webhooks `https://site.wepaint.ai`
 
 ### Polar Sandbox Configuration
 
@@ -239,22 +256,22 @@ For testing payments without real money:
    - `POLAR_API_BASE_URL`: `https://sandbox-api.polar.sh`
 3. **Test Card**: Use `4242 4242 4242 4242` with any future date and CVC
 4. **Product IDs**: Keep the IDs in the Convex environment; they must never use a `VITE_` prefix
+5. **Production Webhook URL**: `https://site.wepaint.ai/webhooks/polar` (see `docs/POLAR_SETUP.md`)
 
 ### Debugging Tips
 
-- For noisy Convex logs, use the `[AI-GEN]` prefix to filter AI generation logs
-- Check both development and production deployments - they use different URLs
-- Production logs: https://dashboard.convex.dev/t/travis-irby/wepaintai-core/graceful-blackbird-369/logs
-- Development logs: https://dashboard.convex.dev/d/polished-flamingo-936
+- Filter Convex logs with `[AI-GEN]`, `[GEMINI]`, `[BG-REMOVAL]`, `[IMAGE-MERGE]`, or `[POLAR-ALERT]`
+- Self-hosted production Convex dashboard (loopback-only on the Mac mini): `ssh -L 6791:127.0.0.1:6791 -L 3210:127.0.0.1:3210 <mini>` and open `http://127.0.0.1:6791`
+- Self-hosted production app and backup logs on the mini: `~/Library/Logs/wepaintai/app.log` and `~/Library/Logs/wepaintai/backup.log`
 
 ## AI Generation Implementation Details
 
-The AI generation feature (`/convex/aiGeneration.ts`) integrates with Replicate's Flux Kontext Pro model. Key implementation notes:
+AI operations live in `convex/aiGeneration.ts` (Replicate Flux Kontext Pro), `convex/geminiGeneration.ts` (Gemini), `convex/backgroundRemoval.ts`, `convex/imageMerger.ts`, `convex/aiOperations.ts`, and `convex/replicate.ts`. Key implementation notes:
 
 1. **Replicate API Quirk**: The model sometimes returns the output URL as an array of single characters (e.g., `["h", "t", "t", "p", "s", ":", "/", "/", ...]`) instead of a string. The code handles this by:
    - Detecting arrays with many single-character strings
-   - Joining them to form the complete URL
-   - Falling back to direct URL usage if storage fails
+   - Joining them to form the complete URL and validating against the HTTPS `replicate.delivery` allowlist
+   - Marking the operation `failed_billed` if download, binary validation, or Convex storage fails (never persisting expiring provider URLs)
 
 2. **Image Storage**: Generated images are downloaded and stored in Convex storage to ensure reliable serving and avoid CORS issues.
 
