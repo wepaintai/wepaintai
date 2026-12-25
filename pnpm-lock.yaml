@@ -44,9 +44,6 @@ importers:
       '@convex-dev/better-auth':
         specifier: ^0.13.1
         version: 0.13.1(@standard-schema/spec@1.1.0)(better-auth@1.7.31(@tanstack/react-start@1.170.1(@types/react@19.2.17)(esbuild@0.28.1)(react-dom@19.2.7(react@19.2.7))(react@19.2.7)(rolldown@1.5.1)(rollup@4.62.2)(vite@8.4.4(@types/node@26.1.0)(esbuild@0.28.1)(jiti@2.7.0)(terser@5.40.0)(tsx@4.20.5)))(react-dom@19.2.7(react@19.2.7))(react@19.2.7)(vitest@4.1.10(@edge-runtime/vm@5.0.0)(@types/node@26.1.0)(happy-dom@21.0.4)(vite@8.4.4(@types/node@26.1.0)(esbuild@0.28.1)(jiti@2.7.0)(terser@5.40.0)(tsx@4.20.5))))(convex@1.52.0(react@19.2.7))(prettier@3.9.4)(react@19.2.7)(typescript@5.9.3)
-      '@polar-sh/sdk':
-        specifier: ^0.48.1
-        version: 0.48.1
       '@tailwindcss/vite':
         specifier: ^4.3.2
         version: 4.3.2(vite@8.4.4(@types/node@26.1.0)(esbuild@0.28.1)(jiti@2.7.0)(terser@5.40.0)(tsx@4.20.5))
@@ -928,9 +925,6 @@ packages:
 
   '@oxc-project/types@0.163.0':
     resolution: {integrity: sha512-qhrnX/CaAe5hmDfzReWpZifJ7hJ7hfR4ChsDF355GjyoQAJjB2wXy5aFvJqpNCu1sEevUO45REl7JgtF1X+y8w==}
-
-  '@polar-sh/sdk@0.48.1':
-    resolution: {integrity: sha512-FmU6eLJRXJ6Zau0IkqscfkFta8xxYbFV1VD9zzS2Ki2btCuFmUyPZOkHOXU77R892h2zyBegLnHS7jrOhMN1Sw==}
 
   '@posthog/core@1.39.6':
     resolution: {integrity: sha512-o6ajIwN5zXoNP0D4H/QPmOyibNTUkSyOR6ya7AG5U2ywXx4awo72L2KnCoiZPQM5x/bXv6jPBdimH8M18Ax0aw==}
@@ -4095,11 +4089,6 @@ snapshots:
   '@oxc-project/types@0.138.0': {}
 
   '@oxc-project/types@0.163.0': {}
-
-  '@polar-sh/sdk@0.48.1':
-    dependencies:
-      standardwebhooks: 1.0.0
-      zod: 4.6.7
 
   '@posthog/core@1.39.6':
     dependencies:
