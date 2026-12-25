@@ -4,6 +4,7 @@ import { api, internal } from './_generated/api'
 import type { Id } from './_generated/dataModel'
 import { getPublicTokenPackages, getTokenPackage } from './polarPackages'
 import { MAX_CHECKOUTS_PER_WINDOW, MAX_WEBHOOK_BODY_BYTES } from './polarWebhook'
+import { verifyPolarWebhook, WebhookVerificationError } from './polarWebhookVerification'
 import schema from './schema'
 import { modules } from './test.setup'
 
@@ -165,6 +166,7 @@ async function createWebhookHeaders(
   body: string,
   options: {
     secret?: string
+    key?: Uint8Array<ArrayBuffer>
     timestamp?: Date
     webhookId?: string
   } = {}
@@ -175,7 +177,7 @@ async function createWebhookHeaders(
   const timestampSeconds = Math.floor(timestamp.getTime() / 1000).toString()
   const key = await crypto.subtle.importKey(
     'raw',
-    new TextEncoder().encode(secret),
+    options.key ?? new TextEncoder().encode(secret),
     { name: 'HMAC', hash: 'SHA-256' },
     false,
     ['sign']
@@ -578,6 +580,61 @@ describe('Polar webhook security and delivery handling', () => {
     expect(logged).not.toContain('private-authorization-marker')
     expect(logged).not.toContain(headers['webhook-signature'])
     expect(logged).not.toContain(webhookSecret)
+  })
+
+  // Convex's default runtime has no Node `Buffer`, but the test runtime does.
+  test('verifies deliveries without Node Buffer', async () => {
+    const body = JSON.stringify({ type: 'product.updated', data: {} })
+    const good = await createWebhookHeaders(body)
+    const bad = await createWebhookHeaders(body, { secret: 'wrong-webhook-secret' })
+    vi.stubGlobal('Buffer', undefined)
+    try {
+      expect(verifyPolarWebhook(body, good, webhookSecret)).toBeNull()
+      expect(() => verifyPolarWebhook(body, bad, webhookSecret)).toThrow(WebhookVerificationError)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  test.each([
+    ['legacy (whole secret as the key)', (secret: string) => new TextEncoder().encode(secret)],
+    [
+      'Standard Webhooks (base64-decoded key)',
+      (secret: string) =>
+        Uint8Array.from(atob(secret.slice('whsec_'.length)), (c) => c.charCodeAt(0)),
+    ],
+  ])('accepts a whsec_ secret signed with the %s scheme', async (_name, keyFor) => {
+    const t = createTestBackend()
+    const secret = `whsec_${btoa('0123456789abcdef0123456789abcdef')}`
+    vi.stubEnv('POLAR_WEBHOOK_SECRET', secret)
+    const body = JSON.stringify({ type: 'product.updated', data: {} })
+
+    const signed = await t.fetch('/webhooks/polar', {
+      method: 'POST',
+      headers: await createWebhookHeaders(body, { key: keyFor(secret) }),
+      body,
+    })
+    expect(signed.status).toBe(200)
+
+    const tampered = await t.fetch('/webhooks/polar', {
+      method: 'POST',
+      headers: await createWebhookHeaders(body, { key: keyFor(secret) }),
+      body: body.replace('product', 'order'),
+    })
+    expect(tampered.status).toBe(401)
+  })
+
+  test('does not accept an empty key when the secret is only the whsec_ prefix', async () => {
+    const t = createTestBackend()
+    vi.stubEnv('POLAR_WEBHOOK_SECRET', 'whsec_')
+    const body = JSON.stringify({ type: 'product.updated', data: {} })
+    // HMAC pads keys with zeros, so a single zero byte is equivalent to an empty key.
+    const response = await t.fetch('/webhooks/polar', {
+      method: 'POST',
+      headers: await createWebhookHeaders(body, { key: new Uint8Array(1) }),
+      body,
+    })
+    expect(response.status).toBe(401)
   })
 
   test('rejects an expired signed delivery before processing it', async () => {

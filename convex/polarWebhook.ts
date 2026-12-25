@@ -1,7 +1,6 @@
 import { httpAction, internalMutation, internalQuery } from './_generated/server'
 import { v } from 'convex/values'
 import { internal } from './_generated/api'
-import { validateEvent, WebhookVerificationError } from '@polar-sh/sdk/webhooks'
 import {
   getTokenPackage,
   getTokenPackageDefinition,
@@ -10,6 +9,7 @@ import {
 } from './polarPackages'
 import { assertPositiveTokenAmount, isValidTokenBalance } from './tokenPolicy'
 import { polarAlert, settleCheckout } from './polarReconcile'
+import { verifyPolarWebhook, WebhookVerificationError } from './polarWebhookVerification'
 import { sanitizeErrorMessage } from './replicate'
 
 export const MAX_WEBHOOK_BODY_BYTES = 256 * 1024 // 256 KB
@@ -88,9 +88,9 @@ export const handlePolarWebhook = httpAction(async (ctx, request) => {
     return payloadTooLargeResponse()
   }
 
-  let event: ReturnType<typeof validateEvent>
+  let event: ReturnType<typeof verifyPolarWebhook>
   try {
-    event = validateEvent(rawBody, verificationHeaders(request.headers), webhookSecret)
+    event = verifyPolarWebhook(rawBody, verificationHeaders(request.headers), webhookSecret)
   } catch (error) {
     if (error instanceof WebhookVerificationError) {
       console.warn('[Polar Webhook] Webhook verification failed')
@@ -99,6 +99,10 @@ export const handlePolarWebhook = httpAction(async (ctx, request) => {
     console.warn('[Polar Webhook] Malformed webhook event rejected')
     return malformedResponse()
   }
+
+  // Signed, but a type we don't act on. A non-2xx would make Polar retry it and
+  // eventually disable the endpoint.
+  if (event === null) return ok()
 
   try {
     if (event.type === 'checkout.updated' || event.type === 'checkout.expired') {

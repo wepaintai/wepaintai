@@ -86,6 +86,7 @@
     "react": "^19.2.7",
     "react-dom": "^19.2.7",
     "react-konva": "^19.2.5",
+    "standardwebhooks": "1.0.0",
     "tailwind-merge": "^3.6.0",
     "tailwindcss": "^4.3.2",
     "vite": "^8.1.7"
