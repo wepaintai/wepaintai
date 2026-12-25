@@ -1,8 +1,5 @@
-import { WebhookCheckoutExpiredPayload$inboundSchema } from '@polar-sh/sdk/models/components/webhookcheckoutexpiredpayload'
-import { WebhookCheckoutUpdatedPayload$inboundSchema } from '@polar-sh/sdk/models/components/webhookcheckoutupdatedpayload'
-import { WebhookOrderPaidPayload$inboundSchema } from '@polar-sh/sdk/models/components/webhookorderpaidpayload'
-import { WebhookOrderRefundedPayload$inboundSchema } from '@polar-sh/sdk/models/components/webhookorderrefundedpayload'
 import { Webhook, WebhookVerificationError } from 'standardwebhooks'
+import { parseCheckout } from './polarReconcile'
 
 export { WebhookVerificationError }
 
@@ -42,17 +39,48 @@ function verifySignature(body: string, headers: Record<string, string>, secret: 
   throw failure
 }
 
+function parseOrder(data: unknown) {
+  if (!data || typeof data !== 'object') return null
+  const { id, paid, billing_reason, checkout_id, refunded_amount, net_amount, status } =
+    data as Record<string, unknown>
+  if (
+    typeof id !== 'string' ||
+    !id ||
+    typeof paid !== 'boolean' ||
+    typeof billing_reason !== 'string' ||
+    (checkout_id != null && typeof checkout_id !== 'string') ||
+    (refunded_amount != null && !Number.isFinite(refunded_amount)) ||
+    (net_amount != null && !Number.isFinite(net_amount))
+  ) {
+    return null
+  }
+  return {
+    id,
+    paid,
+    billingReason: billing_reason,
+    checkoutId: checkout_id ?? null,
+    refundedAmount: (refunded_amount as number | null | undefined) ?? 0,
+    netAmount: (net_amount as number | null | undefined) ?? undefined,
+    status: typeof status === 'string' ? status : undefined,
+  }
+}
+
+function required<T>(value: T | null, type: string): T {
+  if (value === null) throw new Error(`Malformed ${type} event`)
+  return value
+}
+
+// Reads only the fields we use instead of validating Polar's full schema, whose
+// fields change with each quarterly API version.
 function parseEvent(payload: unknown) {
-  const type = (payload as { type?: unknown } | null)?.type
+  const { type, data } = (payload ?? {}) as { type?: unknown; data?: unknown }
   switch (type) {
     case 'checkout.updated':
-      return WebhookCheckoutUpdatedPayload$inboundSchema.parse(payload)
     case 'checkout.expired':
-      return WebhookCheckoutExpiredPayload$inboundSchema.parse(payload)
+      return { type, data: required(parseCheckout(data), type) }
     case 'order.paid':
-      return WebhookOrderPaidPayload$inboundSchema.parse(payload)
     case 'order.refunded':
-      return WebhookOrderRefundedPayload$inboundSchema.parse(payload)
+      return { type, data: required(parseOrder(data), type) }
     default:
       if (typeof type !== 'string') throw new Error('Webhook event has no type')
       return null
@@ -64,9 +92,8 @@ function parseEvent(payload: unknown) {
  * a type we don't handle. Throws WebhookVerificationError when the signature is
  * bad, and any other error when the signed payload is malformed.
  *
- * This replaces `validateEvent` from `@polar-sh/sdk/webhooks`, which calls
- * Node's `Buffer`. Convex's default runtime has no `Buffer`, so it threw on
- * every delivery, and it only knows the legacy signing scheme.
+ * We don't use `validateEvent` from `@polar-sh/sdk`: it needs Node's `Buffer`,
+ * which Convex's default runtime doesn't provide.
  */
 export function verifyPolarWebhook(body: string, headers: Record<string, string>, secret: string) {
   return parseEvent(verifySignature(body, headers, secret))

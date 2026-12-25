@@ -582,6 +582,24 @@ describe('Polar webhook security and delivery handling', () => {
     expect(logged).not.toContain(webhookSecret)
   })
 
+  test('credits a checkout whose payload has only the fields we use', async () => {
+    // Polar removes fields in each quarterly API version (2027-01 drops several).
+    const t = createTestBackend()
+    const userId = await seedUser(t, 'minimal-payload-user', 'minimal@example.com')
+    await seedPendingPurchase(t, userId, 'checkout-50', 0)
+    const { data, type } = checkoutUpdatedEvent(userId)
+    const { id, status, amount, currency, product_id, external_customer_id } = data
+
+    const response = await deliverWebhook(t, {
+      type,
+      data: { id, status, amount, currency, product_id, external_customer_id },
+    })
+
+    expect(response.status).toBe(200)
+    const user = await t.run((ctx) => ctx.db.get(userId))
+    expect(user?.tokens).toBe(53)
+  })
+
   // Convex's default runtime has no Node `Buffer`, but the test runtime does.
   test('verifies deliveries without Node Buffer', async () => {
     const body = JSON.stringify({ type: 'product.updated', data: {} })

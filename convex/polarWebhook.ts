@@ -70,7 +70,7 @@ async function readTextBodyWithCap(request: Request, maxBytes: number): Promise<
 // Polar webhook handler.
 //
 // Response policy: oversized bodies are 413, signature/verification failures are
-// 401, events that fail Polar's schema are 400, and transient processing errors
+// 401, malformed events are 400, and transient processing errors
 // are 5xx so Polar retries. A validly signed event is never answered with a 4xx
 // for business reasons (unknown checkout, mismatched product, ...): those return
 // 200 and log a `[POLAR-ALERT]` line, because retrying an unchanged event cannot
@@ -114,23 +114,7 @@ export const handlePolarWebhook = httpAction(async (ctx, request) => {
           ? 'expired'
           : checkoutData.status
 
-      await settleCheckout(
-        ctx,
-        {
-          id: checkoutData.id,
-          status,
-          productId: checkoutData.productId ?? null,
-          amount: checkoutData.amount,
-          discountAmount: checkoutData.discountAmount ?? undefined,
-          netAmount: checkoutData.netAmount ?? undefined,
-          taxAmount: checkoutData.taxAmount ?? null,
-          totalAmount: checkoutData.totalAmount ?? undefined,
-          taxBehavior: checkoutData.taxBehavior ?? null,
-          currency: checkoutData.currency,
-          externalCustomerId: checkoutData.externalCustomerId ?? null,
-        },
-        event.type
-      )
+      await settleCheckout(ctx, { ...checkoutData, status }, event.type)
       return ok()
     }
 
@@ -156,7 +140,7 @@ export const handlePolarWebhook = httpAction(async (ctx, request) => {
 
     if (event.type === 'order.refunded') {
       const order = event.data
-      const refundedAmount = order.refundedAmount ?? 0
+      const { refundedAmount } = order
       if (!order.checkoutId) {
         polarAlert('Refunded order has no checkoutId', {
           orderId: order.id,
@@ -169,8 +153,8 @@ export const handlePolarWebhook = httpAction(async (ctx, request) => {
         checkoutId: order.checkoutId,
         orderId: order.id,
         refundedAmount,
-        orderNetAmount: typeof order.netAmount === 'number' ? order.netAmount : undefined,
-        orderStatus: typeof order.status === 'string' ? order.status : undefined,
+        orderNetAmount: order.netAmount,
+        orderStatus: order.status,
       })
       return ok()
     }

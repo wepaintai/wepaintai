@@ -129,13 +129,15 @@ type FetchCheckoutResult =
   | { kind: 'rate_limited' }
   | { kind: 'error' }
 
-function parseCheckout(body: unknown, expectedId: string): CheckoutSnapshot | null {
+/** Reads only the fields we use, so it accepts every supported Polar API version. */
+export function parseCheckout(body: unknown): CheckoutSnapshot | null {
   if (!body || typeof body !== 'object') {
     return null
   }
   const record = body as Record<string, unknown>
   if (
-    record.id !== expectedId ||
+    typeof record.id !== 'string' ||
+    !record.id ||
     typeof record.status !== 'string' ||
     typeof record.amount !== 'number' ||
     !Number.isFinite(record.amount) ||
@@ -200,8 +202,8 @@ async function fetchCheckout(
       })
       return { kind: 'error' }
     }
-    const checkout = parseCheckout(await response.json(), checkoutId)
-    if (!checkout) {
+    const checkout = parseCheckout(await response.json())
+    if (!checkout || checkout.id !== checkoutId) {
       polarAlert('Polar returned an unexpected checkout shape', {
         checkoutId,
         reason: 'malformed',
